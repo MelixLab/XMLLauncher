@@ -26,8 +26,15 @@
 
         <!-- 固定标题区位于 Frame 外，只有内容行参与子页面转场。 -->
         <Grid x:Name="PageHeader" Style="{StaticResource PageContentStyle}" Padding="32,28,32,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
             <controls:PageBreadcrumb x:Name="VersionBreadcrumb" CurrentTitle="版本列表"
                                      ParentClicked="Back_Click" />
+            <Button x:Name="ImportPackButton" Grid.Column="1" Content="导入整合包"
+                    Click="ImportPack_Click" AutomationProperties.Name="导入 Modrinth 整合包"
+                    ToolTipService.ToolTip="导入 .mrpack，自动安装游戏、加载器和模组" />
         </Grid>
 
         <!-- ================================================================

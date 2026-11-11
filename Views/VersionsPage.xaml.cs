@@ -948,6 +948,11 @@ public sealed partial class VersionsPage : Page
     private async void Install_Click(object sender, RoutedEventArgs e)
     {
         if (_selected is null || _installing) return;
+        if (AppState.Downloads.Jobs.Any(j => j.IsRunning && j.OperationKey.StartsWith("modpack:", StringComparison.Ordinal)))
+        {
+            MainWindow.Instance?.Toast("请等待整合包导入完成后再安装其他版本。", true);
+            return;
+        }
 
         var game = _selected.Id;
         var loader = _loader;
@@ -1015,6 +1020,72 @@ public sealed partial class VersionsPage : Page
             _installing = false;
             if (_active) UpdateSummary();
         }
+    }
+
+    private async void ImportPack_Click(object sender, RoutedEventArgs e)
+    {
+        ImportPackButton.IsEnabled = false;
+        DownloadJob? job = null;
+        try
+        {
+            var picker = new Windows.Storage.Pickers.FileOpenPicker();
+            WinRT.Interop.InitializeWithWindow.Initialize(picker,
+                WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance!));
+            picker.FileTypeFilter.Add(".mrpack");
+            picker.FileTypeFilter.Add(".zip");
+            var file = await picker.PickSingleFileAsync();
+            if (file is null) return;
+            var pack = await Task.Run(() => ModpackService.Inspect(file.Path));
+            var name = new TextBox { Header = "实例名称", Text = string.Join("_",
+                pack.Name.Split(Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries)).Trim().TrimEnd('.') };
+            var optional = new CheckBox { Content = "同时安装客户端可选文件", IsChecked = true };
+            var panel = new StackPanel { Spacing = 12 };
+            panel.Children.Add(new TextBlock { Text = $"{pack.Name} · {pack.Version}\nMinecraft {pack.Minecraft} · {pack.Loader} {pack.LoaderVersion}\n{pack.Files.Count} 个文件；导入后使用独立模组和存档目录。",
+                TextWrapping = TextWrapping.Wrap });
+            panel.Children.Add(name);
+            panel.Children.Add(optional);
+            var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            panel.Children.Add(error);
+            var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "导入整合包", Content = panel,
+                PrimaryButtonText = "开始导入", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary };
+            dialog.PrimaryButtonClick += (_, args) =>
+            {
+                try
+                {
+                    ModpackService.ValidateSegment(name.Text.Trim());
+                    if (Directory.Exists(Paths.VersionDir(name.Text.Trim()))) throw new IOException("已存在同名实例，请换一个名称。");
+                }
+                catch (Exception ex) { error.Text = ex.Message; args.Cancel = true; }
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            var instanceName = name.Text.Trim();
+            // 与普通版本安装串行，避免同时改写相同加载器文件。
+            if (AppState.Downloads.Jobs.Any(j => j.IsRunning))
+            {
+                MainWindow.Instance?.Toast("请等待当前下载任务完成后再导入整合包。", true);
+                return;
+            }
+            job = AppState.Downloads.Begin("导入 " + pack.Name, operationKey: "modpack:" + instanceName);
+            MainWindow.Instance?.NavigateTo("downloads");
+            var activeJob = job;
+            var progress = new Progress<InstallProgress>(p => DispatcherQueue.TryEnqueue(() => activeJob.Apply(p)));
+            var id = await ModpackService.ImportAsync(file.Path, instanceName, optional.IsChecked == true, progress, job.Cts.Token);
+            AppState.Settings.Instances[id] = new InstanceSettings { Isolated = true };
+            AppState.SelectedVersion = id;
+            AppState.Settings.LastVersionId = id;
+            SettingsService.Save();
+            AppState.RefreshInstalled();
+            AppState.Downloads.Finish(job, true);
+            MainWindow.Instance?.Toast("整合包已导入：" + id);
+        }
+        catch (OperationCanceledException) { if (job is not null) AppState.Downloads.Finish(job, false, "已取消"); }
+        catch (Exception ex)
+        {
+            Log.Error("Modpack import", ex);
+            if (job is not null) AppState.Downloads.Finish(job, false, ex.Message);
+            MainWindow.Instance?.Toast("整合包导入失败：" + FirstLine(ex.Message), true);
+        }
+        finally { ImportPackButton.IsEnabled = true; }
     }
 
     private static string FirstLine(string s)

@@ -19,6 +19,17 @@
 - **种子地图工作台**：XMLLauncher 自己维护完整的 Java 种子地图页面和独立窗口，
   通过 `RZeroF1.Minecraft.SeedMap` NuGet 包获取群系瓦片、结构、坐标和导出能力
 
+## 整合包导入
+
+在 **版本库 → 右上角「导入整合包」** 选择 Modrinth `.mrpack` 文件，或包含根目录 `modrinth.index.json` 的 `.zip`。
+确认包名、Minecraft / 加载器版本和实例名称后即可导入；可选择是否包含客户端可选文件。
+
+- 自动安装 Minecraft 以及 Fabric / Quilt / Forge / NeoForge 加载器；Forge / NeoForge 安装需要本机 Java。
+- 下载包清单中的客户端文件，检查文件大小及 SHA-512（或 SHA-1），并应用 `overrides`、`client-overrides` 配置。
+- 在下载页查看步骤、取消任务；成功后自动选中实例并启用版本隔离，模组、配置、存档保存在该实例目录。
+- 同名实例不会覆盖；失败或取消会清理导入临时目录，已安装的共享游戏及加载器依赖会保留。
+- 当前不支持直接解析 CurseForge `manifest.json` ZIP、服务器包或任意普通 ZIP；可以先用其他启动器安装，再使用已有的游戏目录迁移功能。
+
 ## 技术栈
 
 | 用途 | 选择 |
