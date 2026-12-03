@@ -46,7 +46,7 @@ public sealed partial class SettingsPage : Page
 
     private void NavigateCategory(int index)
     {
-        bool animate = _selectedIndex >= 0 && new UISettings().AnimationsEnabled;
+        bool animate = _selectedIndex >= 0 && WindowAppearance.NavigateWithMotion;
         CategoryFrame.ContentTransitions.Clear();
         if (animate) CategoryFrame.ContentTransitions.Add(new NavigationThemeTransition());
         NavigationTransitionInfo transition = !animate
@@ -61,6 +61,7 @@ public sealed partial class SettingsPage : Page
         if (CategoryFrame.Navigate(CategoryPages[index], null, transition))
         {
             _selectedIndex = index;
+            ApplyInsets();
 
             // 页面刚导航完，子控件还没生成，这时候扫是空的。
             // 等到下一帧再扫一次，外观/账户/高级页里的文字才会换成 Noto。
@@ -73,8 +74,19 @@ public sealed partial class SettingsPage : Page
 
     private void PageLayout_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        double side = e.NewSize.Width < 640 ? 16 : 32;
-        PageLayout.Padding = new Thickness(side, e.NewSize.Width < 640 ? 20 : 28, side, 0);
+        ApplyInsets();
+    }
+
+    private void ApplyInsets()
+    {
+        if (CategoryFrame == null) return;
+        var width = PageLayout.ActualWidth;
+        double side = width < 640 ? 16 : 32;
+        var inset = Math.Max(side, (width - 1136) / 2);
+        SettingsHeader.Margin = new Thickness(inset, width < 640 ? 20 : 28, inset, 16);
+        CategoryNavigation.Margin = new Thickness(inset, 0, inset, 0);
+        if (CategoryFrame.Content is Page { Content: ContentControl { Content: Grid body } })
+            body.Padding = new Thickness(inset, 16, inset, 24);
     }
 
 }

@@ -3,6 +3,7 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using LinxLauncher.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
@@ -14,7 +15,6 @@ namespace LinxLauncher.Controls;
 /// <summary>概览页功能卡片：图标 + 标题 + 状态 + 可选操作，带 Defender 式鼠标 Reveal。</summary>
 public sealed partial class FeatureCard : UserControl
 {
-    private const double AmbientReach = 150.0;
     private const int SurfaceTextureSize = 384;
     private const byte DarkRevealPeakAlpha = 0x90;
     private const byte LightRevealPeakAlpha = 0x58;
@@ -53,7 +53,8 @@ public sealed partial class FeatureCard : UserControl
     private readonly TranslateTransform _surfacePosition = new();
     private Point _lastPointer;
     private bool _hasPointer;
-    private bool _inside;
+    private Button? _actionToRestore;
+    private RoutedEventHandler? _invoked;
     private readonly UISettings _uiSettings = new();
     private readonly AccessibilitySettings _accessibilitySettings = new();
     private long _pressedToken;
@@ -90,15 +91,25 @@ public sealed partial class FeatureCard : UserControl
                 _uiSettings.AnimationsEnabledChanged -= MotionSettingsChanged;
             _uiSettings.ColorValuesChanged -= ContrastSettingsChanged;
             ThemeService.AppearanceChanged -= AppearanceChanged;
+            _actionToRestore = null;
             ResetReveal();
             PressedFill.Opacity = 0;
         };
-        PointerMoved += (_, e) =>
-        {
-            var point = e.GetCurrentPoint(this).Position;
-            UpdateReveal(point.X, point.Y);
-        };
-        // 父级容器继续驱动邻近描边；离开单张卡片时只收起表面光，不清除余光。
+        var track = new PointerEventHandler(TrackPointer);
+        var clear = new PointerEventHandler((_, _) => ResetReveal());
+        AddHandler(PointerEnteredEvent, track, true);
+        AddHandler(PointerMovedEvent, track, true);
+        AddHandler(PointerExitedEvent, clear, true);
+        AddHandler(PointerCanceledEvent, clear, true);
+        AddHandler(PointerCaptureLostEvent, clear, true);
+        IsEnabledChanged += (_, _) => { if (!IsEnabled) ResetReveal(); };
+    }
+
+    /// <summary>订阅后，卡面原生按钮执行此操作；只设置 NavTag 时沿用页面导航。</summary>
+    public event RoutedEventHandler Invoked
+    {
+        add { _invoked += value; UpdateNavigation(); }
+        remove { _invoked -= value; UpdateNavigation(); }
     }
 
     /// <summary>卡片图标（Icons.xaml 里的 DataTemplate，48×48 画布）。</summary>
@@ -142,53 +153,78 @@ public sealed partial class FeatureCard : UserControl
     //  Reveal
     // ==================================================================
 
+    private void TrackPointer(object sender, PointerRoutedEventArgs e)
+    {
+        bool mouse = e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse;
+        bool entering = !_hasPointer;
+        var point = e.GetCurrentPoint(this).Position;
+        UpdateReveal(point.X, point.Y);
+        if (mouse && _hasPointer)
+        {
+            MainWindow.Instance?.TrackCardMouse(this);
+            if (entering) InteractionMotion.SetHovered(NavigationButton, NavigationButton.IsPointerOver);
+            if (_actionToRestore is { } button)
+            {
+                _actionToRestore = null;
+                if (button.IsLoaded && button.XamlRoot == XamlRoot && button.IsEnabled && !button.IsPressed)
+                {
+                    var p = e.GetCurrentPoint(button).Position;
+                    if (p.X >= 0 && p.Y >= 0 && p.X < button.ActualWidth && p.Y < button.ActualHeight)
+                        VisualStateManager.GoToState(button, "PointerOver", true);
+                }
+            }
+        }
+    }
+
+    internal void WindowMouseLeft()
+    {
+        ResetReveal();
+        InteractionMotion.SetHovered(NavigationButton, false);
+        // WinUI 也可能把 Actions 按钮留在 PointerOver。这里只同步背景，不改变焦点、捕获或按压。
+        if (Actions is Button { IsEnabled: true, IsPressed: false, IsPointerOver: true } action)
+        {
+            _actionToRestore = action;
+            VisualStateManager.GoToState(action, "Normal", true);
+        }
+    }
+
     public void UpdateReveal(double px, double py)
     {
         if (_revealBrush is null) return;
-        ConfigureMotion();
-        if (!IsEnabled || _accessibilitySettings.HighContrast) { ResetReveal(); return; }
-
-        double w = ActualWidth;
-        double h = ActualHeight;
-        if (w <= 0 || h <= 0) return;
-
-        double dx = Math.Max(0.0, Math.Max(-px, px - w));
-        double dy = Math.Max(0.0, Math.Max(-py, py - h));
-        bool inside = dx <= 0.0 && dy <= 0.0;
-        _lastPointer = new Point(px, py);
-        _hasPointer = true;
-
-        if (_inside != inside)
+        if (!IsLoaded || !IsEnabled || _accessibilitySettings.HighContrast ||
+            px < 0 || py < 0 || px >= ActualWidth || py >= ActualHeight)
         {
-            _inside = inside;
+            ResetReveal();
+            return;
+        }
+
+        _lastPointer = new Point(px, py);
+        if (!_hasPointer)
+        {
+            _hasPointer = true;
+            RevealStroke.Opacity = 1;
             UpdateHoverFeedback();
         }
-        // 缝隙两侧与卡片内部使用连续的强度，避免边界处从 1 突然降到 0.45。
-        SetOpacity(RevealStroke, Math.Max(0, 1 - Math.Sqrt(dx * dx + dy * dy) / AmbientReach));
-
-        // 绝对 DIP 半径让宽卡、窄卡上的光斑保持圆形，并让相邻卡片的余光自然衰减。
-        var origin = new Point(px, py);
-
-        _revealBrush.Center = origin;
-        _revealBrush.GradientOrigin = origin;
+        _revealBrush.Center = _lastPointer;
+        _revealBrush.GradientOrigin = _lastPointer;
         _surfacePosition.X = px - SurfaceTextureSize / 2;
         _surfacePosition.Y = py - SurfaceTextureSize / 2;
     }
 
     public void ResetReveal()
     {
+        MainWindow.Instance?.ForgetCardMouse(this);
         _hasPointer = false;
-        _inside = false;
         HoverFill.Opacity = 0;
         SurfaceGlow.Opacity = 0;
-        SetOpacity(RevealStroke, 0.0);
+        RevealStroke.Opacity = 0;
     }
 
     private void BuildRevealBrush()
     {
         bool dark = ThemeService.IsDark;
 
-        // 深色白光、浅色柔和阴影；表面开关不改变相邻卡片的边缘追光。
+        // 深色白光、浅色柔和阴影。
         Color Shade(byte alpha) => dark
             ? Color.FromArgb(alpha, 0xFF, 0xFF, 0xFF)
             : Color.FromArgb(alpha, 0x00, 0x00, 0x00);
@@ -252,15 +288,9 @@ public sealed partial class FeatureCard : UserControl
         return bitmap;
     }
 
-    private static void SetOpacity(UIElement element, double value)
-    {
-        if (Math.Abs(element.Opacity - value) > 0.02)
-            element.Opacity = value;
-    }
-
     private void UpdateHoverFeedback()
     {
-        bool hovered = _inside && IsEnabled && !_accessibilitySettings.HighContrast;
+        bool hovered = _hasPointer && IsEnabled && !_accessibilitySettings.HighContrast;
         bool useGlow = ThemeService.IsDark || AppState.Settings.LightCardGlowEnabled;
         SurfaceGlow.Opacity = hovered && useGlow ? 1 : 0;
         // 仅在用户关闭浅色光晕时，用整卡灰底提供替代悬停反馈。
@@ -276,7 +306,8 @@ public sealed partial class FeatureCard : UserControl
     private void UpdateNavigation()
     {
         if (NavigationButton is null) return;
-        NavigationButton.Visibility = string.IsNullOrWhiteSpace(NavTag) ? Visibility.Collapsed : Visibility.Visible;
+        NavigationButton.Visibility = _invoked != null || !string.IsNullOrWhiteSpace(NavTag)
+            ? Visibility.Visible : Visibility.Collapsed;
         UpdatePressedFill();
     }
 
@@ -307,6 +338,7 @@ public sealed partial class FeatureCard : UserControl
 
     private void Navigation_Click(object sender, RoutedEventArgs e)
     {
-        if (!string.IsNullOrWhiteSpace(NavTag)) MainWindow.Instance?.NavigateTo(NavTag);
+        if (_invoked is { } invoked) invoked(this, e);
+        else if (!string.IsNullOrWhiteSpace(NavTag)) MainWindow.Instance?.NavigateTo(NavTag);
     }
 }

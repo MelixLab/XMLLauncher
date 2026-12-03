@@ -5,11 +5,14 @@ using System.Threading.Tasks;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Navigation;
+using Microsoft.UI.Dispatching;
+using VirtualKey = Windows.System.VirtualKey;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
-using Ellipse = Microsoft.UI.Xaml.Shapes.Ellipse;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 using LinxLauncher.Services;
@@ -29,6 +32,18 @@ public sealed partial class MainWindow : Window
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT point);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsChild(IntPtr parent, IntPtr child);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct POINT
@@ -70,12 +85,14 @@ public sealed partial class MainWindow : Window
     }
 
     private bool _sized;
-    // 概览/加载器三列卡片需要约 840 DIP 宽度，另留滚动条和取整余量。
-    private const double MinimumClientWidth = 860;
+    private const double MinimumClientWidth = 560;
     private const double MinimumClientHeight = 640;
     private const uint WmGetMinMaxInfo = 0x0024;
     private static readonly UIntPtr WindowSubclassId = new(1);
     private readonly WindowSubclassProc _windowSubclassProc;
+    private readonly IntPtr _mainHwnd;
+    private FeatureCard? _hoveredCard;
+    private DispatcherQueueTimer? _cardMouseTimer;
     private XamlRoot? _sizeRoot;
     private bool _updatingMinimumSize;
     private int _minimumWindowWidth;
@@ -118,6 +135,46 @@ public sealed partial class MainWindow : Window
         int width = Math.Min((int)Math.Ceiling(MinimumClientWidth * scale) + frameWidth, Math.Max(1, area.Width - 40));
         int height = Math.Min((int)Math.Ceiling(MinimumClientHeight * scale) + frameHeight, Math.Max(1, area.Height - 40));
         return (width, height);
+    }
+
+    // 卡片之间共用一个检查。直接跳出窗口时，WinUI 偶尔仍报告上次的卡内坐标。
+    internal void TrackCardMouse(FeatureCard card)
+    {
+        if (_hoveredCard == card) return;
+        _hoveredCard?.WindowMouseLeft();
+        _hoveredCard = card;
+        if (_cardMouseTimer is null)
+        {
+            _cardMouseTimer = DispatcherQueue.CreateTimer();
+            _cardMouseTimer.Interval = TimeSpan.FromMilliseconds(80);
+            _cardMouseTimer.Tick += CheckCardMouse;
+        }
+        _cardMouseTimer.Start();
+    }
+
+    private void CheckCardMouse(DispatcherQueueTimer sender, object args)
+    {
+        if (_hoveredCard is not { } card || !GetCursorPos(out var point)) return;
+        var hit = WindowFromPoint(point);
+        if (hit != _mainHwnd && !IsChild(_mainHwnd, hit))
+        {
+            card.WindowMouseLeft();
+            return;
+        }
+        if (card.XamlRoot is { } root && ScreenToClient(_mainHwnd, ref point))
+        {
+            double scale = root.RasterizationScale;
+            var local = root.Content.TransformToVisual(card).TransformPoint(new Windows.Foundation.Point(point.X / scale, point.Y / scale));
+            if (local.X < 0 || local.Y < 0 || local.X >= card.ActualWidth || local.Y >= card.ActualHeight)
+                card.WindowMouseLeft();
+        }
+    }
+
+    internal void ForgetCardMouse(FeatureCard card)
+    {
+        if (_hoveredCard != card) return;
+        _hoveredCard = null;
+        _cardMouseTimer?.Stop();
     }
 
     private IntPtr WindowSubclassProcHandler(
@@ -164,7 +221,7 @@ public sealed partial class MainWindow : Window
         double scale = WindowScale();
         ApplyWindowMinimumSize();
 
-        int wantW = (int)Math.Round(860 * scale);
+        int wantW = (int)Math.Round((_newTitleBarActive == true ? 1100 : 860) * scale);
         int wantH = (int)Math.Round(780 * scale);
 
         Log.Info($"窗口尺寸 scale={scale} dpi={GetDpiForWindow(hwnd)} root={(Content?.XamlRoot is not null)} → {wantW}x{wantH}");
@@ -195,6 +252,8 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private bool? _newTitleBarActive;
     private bool _titleBarLayoutQueued;
+    private readonly NavigationPaneInteraction _pane;
+    private readonly CancellationTokenSource _windowLifetime = new();
 
     private void TitleBarLayout_SizeChanged(object sender, SizeChangedEventArgs e) => QueueTitleBarLayout();
 
@@ -209,6 +268,7 @@ public sealed partial class MainWindow : Window
                 if (_newTitleBarActive != true || !RootGrid.IsLoaded || RootGrid.XamlRoot is null) return;
                 SyncTitleBarHeight();
                 RootGrid.UpdateLayout();
+                NativeTitleBar.Title = RootGrid.ActualWidth < 760 ? "XML" : "XML Minecraft Launcher";
                 double available = TitleBarSearchHost.ActualWidth;
                 if (available <= 0 || RootGrid.ActualWidth <= 0) return;
 
@@ -229,15 +289,15 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            if (!AppWindowTitleBar.IsCustomizationSupported())
+            bool supported = AppWindowTitleBar.IsCustomizationSupported();
+            bool useNew = supported && AppState.Settings.UseNewTitleBar;
+            if (_newTitleBarActive == useNew) return;
+            ApplyShell(useNew);
+            if (!supported)
             {
                 TitleBarStrip.Visibility = NativeTitleBar.Visibility = Visibility.Collapsed;
                 return;
             }
-
-            bool useNew = AppState.Settings.UseNewTitleBar;
-            if (_newTitleBarActive == useNew) return;
-            _newTitleBarActive = useNew;
 
             SetTitleBar(null);
             NativeTitleBar.Visibility = useNew ? Visibility.Visible : Visibility.Collapsed;
@@ -253,6 +313,14 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             Log.Warn("内容延伸标题栏失败：" + ex.Message);
+            TitleBarStrip.Visibility = NativeTitleBar.Visibility = Visibility.Collapsed;
+            try
+            {
+                SetTitleBar(null);
+                ExtendsContentIntoTitleBar = false;
+            }
+            catch (Exception reset) { Log.Warn("恢复系统标题栏失败：" + reset.Message); }
+            if (_newTitleBarActive != false) ApplyShell(false);
         }
     }
 
@@ -288,9 +356,32 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         Instance = this;
+        _pane = new NavigationPaneInteraction(NavView, PinPaneButton);
+        var shellTips = new ShellToolTips(DispatcherQueue);
+        _themeTip = shellTips.Attach(TitleBarThemeButton, "切换主题");
+        shellTips.Attach(TitleBarAccountButton, "账户菜单");
+        shellTips.Attach(AccountButton, "账户菜单");
+        shellTips.Attach(PinPaneButton, "固定导航栏");
+        shellTips.Attach(TitleBarSearchBox, "搜索页面和设置 (Ctrl+K)");
+        shellTips.Attach(CompactSearchBox, "搜索页面和设置 (Ctrl+K)");
+        NavView.Loaded += (_, _) =>
+        {
+            NavView.ApplyTemplate();
+            if (NavigationPaneBackground.FindElement(NavView, "NavigationViewBackButton") is { } back)
+            {
+                shellTips.Attach(back, "返回 (Alt+Left)");
+                AutomationProperties.SetAcceleratorKey(back, "Alt+Left");
+            }
+        };
+        RootGrid.KeyDown += Root_KeyDown;
+        RootGrid.GotFocus += (_, args) =>
+        {
+            if (args.OriginalSource is Control control && ContentFrame.Content is Page page && BelongsTo(control, page))
+                _pageFocus = new(control);
+        };
         _windowSubclassProc = WindowSubclassProcHandler;
-        _ = SetWindowSubclass(
-            WindowNative.GetWindowHandle(this), _windowSubclassProc, WindowSubclassId, UIntPtr.Zero);
+        _mainHwnd = WindowNative.GetWindowHandle(this);
+        _ = SetWindowSubclass(_mainHwnd, _windowSubclassProc, WindowSubclassId, UIntPtr.Zero);
 
         // 任务栏 / Alt-Tab 的图标走 WM_SETICON：AppWindow.SetIcon 只改标题栏，
         // 任务栏那个窗口按钮会一直是系统默认的白纸图标。
@@ -299,7 +390,8 @@ public sealed partial class MainWindow : Window
         // 主题引擎：窗口材质（云母 / 亚克力 / 高透）、主题色、深浅模式。
         // 设置页每次改动都会调 ThemeService.Apply()，这里只负责首次应用。
         ThemeService.Initialize(this, RootGrid, NavView);
-        NavigationPaneBackground.Attach(NavView);
+        _paneBackground = NavigationPaneBackground.Attach(NavView);
+        InitializeWallpaper();
         UpdateThemeButton();
 
         // 标题栏：内容延伸到标题栏，材质才铺得到最顶上。
@@ -318,15 +410,23 @@ public sealed partial class MainWindow : Window
         AppWindow.Changed += Window_Changed;
         Closed += (_, _) =>
         {
+            shellTips.DismissMouseTip();
+            _hoveredCard?.WindowMouseLeft();
+            _windowLifetime.Cancel();
             AppWindow.Changed -= Window_Changed;
-            _ = RemoveWindowSubclass(WindowNative.GetWindowHandle(this), _windowSubclassProc, WindowSubclassId);
+            _ = RemoveWindowSubclass(_mainHwnd, _windowSubclassProc, WindowSubclassId);
             ThemeService.AppearanceChanged -= SetupTitleBar;
             ThemeService.AppearanceChanged -= UpdateThemeButton;
             if (_sizeRoot is not null) _sizeRoot.Changed -= SizeRoot_Changed;
         };
         // 尺寸必须等窗口真正激活后再设，否则会被 WinUI 的默认 1024×768 覆盖掉。
-        Activated += (_, _) =>
+        Activated += (_, args) =>
         {
+            if (args.WindowActivationState == WindowActivationState.Deactivated)
+            {
+                shellTips.DismissMouseTip();
+                _hoveredCard?.WindowMouseLeft();
+            }
             if (_sized) return;
             _sized = true;
             ApplyWindowSize();
@@ -347,17 +447,27 @@ public sealed partial class MainWindow : Window
             if (AppState.Settings.OnboardingDone) _ = RunStartupChecksAsync();
         };
 
-        AppState.InstalledChanged += () => DispatcherQueue.TryEnqueue(RefreshAccountUi);
-        AppState.Downloads.ActiveChanged += () => DispatcherQueue.TryEnqueue(RefreshAccountUi);
-        AccountStore.Instance.Changed += () => DispatcherQueue.TryEnqueue(RefreshAccountUi);
+        WardrobeService.DisplayChanged += DisplayAvatarChanged;
+        AccountStore.Instance.Changed += AccountChanged;
+        LinxAccountService.PrincipalChanged += AccountChanged;
+        Closed += (_, _) =>
+        {
+            WardrobeService.DisplayChanged -= DisplayAvatarChanged;
+            AccountStore.Instance.Changed -= AccountChanged;
+            LinxAccountService.PrincipalChanged -= AccountChanged;
+        };
 
         RefreshAccountUi();
         UpdateAccountLayout();
 
         // 上次自动更新留下的 .old 文件，能删就删
         UpdateService.CleanupOldFiles();
-        NavView.PaneOpening += (_, _) => UpdateAccountLayout();
-        NavView.PaneClosing += (_, _) => UpdateAccountLayout();
+        NavView.PaneOpened += (_, _) =>
+        {
+            if (_expandOnOpen && _resources is not null) _resources.IsExpanded = true;
+            _expandOnOpen = false;
+        };
+        NavView.RegisterPropertyChangedCallback(NavigationView.IsPaneOpenProperty, (_, _) => UpdateAccountLayout());
         NavView.DisplayModeChanged += (_, _) => UpdateAccountLayout();
 
         // 页面内容（卡片、列表项）是布局阶段才生成的，所以导航后补刷两次：
@@ -366,10 +476,22 @@ public sealed partial class MainWindow : Window
         fontTimer.Interval = TimeSpan.FromMilliseconds(350);
         fontTimer.IsRepeating = false;
         fontTimer.Tick += (_, _) => FontService.RefreshAll();
-        ContentFrame.Navigated += (_, _) =>
+        ContentFrame.Navigating += (_, args) =>
         {
-            NavView.IsBackEnabled = ContentFrame.CanGoBack;
-            SelectNavItem(NavigationTagForPage(ContentFrame.CurrentSourcePageType));
+            if (args.NavigationMode == NavigationMode.New && ContentFrame.Content is Page)
+                _pendingSource = CaptureSource();
+        };
+        ContentFrame.Navigated += (_, args) =>
+        {
+            if (args.NavigationMode == NavigationMode.New && _pendingSource is { } source) _sources.Push(source);
+            _pendingSource = null;
+            _parameter = args.Parameter;
+            var page = (Page)args.Content;
+            ApplySettingsCategory(page, args.Parameter as string);
+            SelectNavItem(CurrentLeaf());
+            UpdateBackButton();
+            if (args.NavigationMode == NavigationMode.Back && _sources.TryPop(out var previous))
+                DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => RestoreSource(page, previous));
             FontService.RefreshAll();
             DispatcherQueue.TryEnqueue(
                 Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
@@ -400,112 +522,311 @@ public sealed partial class MainWindow : Window
         };
     }
 
+    // 一个目录同时提供叶项、搜索与正反向路由。没有可用页面的类型暂不登记。
+    private sealed record Route(string Tag, string Label, Type Page, string? Glyph = null,
+        bool Resource = false, string? Leaf = null, string? Argument = null, string Terms = "");
+
+    private static readonly Route[] Routes =
+    [
+        new("overview", "概览", typeof(OverviewPage), "\uE80F", Terms: "首页 home"),
+        new("resource-library", "资源库概览", typeof(ResourceLibraryPage), "\uE8F1", true, Terms: "资源中心 资源下载"),
+        new("versions", "版本库", typeof(VersionsPage), "\uE8B7", true, Terms: "资源库 获取版本 安装 下载版本"),
+        new("mods", "Mod 下载", typeof(ModsPage), "\uEA86", true, Argument: "mods", Terms: "模组 资源库"),
+        new("shaders", "光影包", typeof(ModsPage), "\uE706", true, Argument: "shaders"),
+        new("resourcepacks", "资源包", typeof(ModsPage), "\uE8B9", true, Argument: "resourcepacks"),
+        new("modpacks", "整合包", typeof(ModsPage), "\uE7B8", true, Argument: "modpacks"),
+        new("datapacks", "数据包", typeof(ModsPage), "\uE943", true, Argument: "datapacks"),
+        new("maps", "地图", typeof(ModsPage), "\uE707", true, Argument: "maps"),
+        new("worlds", "本地世界", typeof(LocalWorldsPage), "\uE909"),
+        new("screenshots", "截图", typeof(ScreenshotsPage), "\uE91B"),
+        new("history", "游玩记录", typeof(PlayHistoryPage), "\uE81C"),
+        new("servers", "游戏服务器", typeof(ServersPage), "\uE968"),
+        new("downloads", "下载管理", typeof(DownloadsPage), "\uE896", Terms: "任务 历史"),
+        new("relay", "联机", typeof(RelayPage), "\uE704", Terms: "房间"),
+        new("community", "社区", typeof(CommunityPage), "\uE8BD"),
+        new("tools", "工具箱", typeof(ToolsPage), "\uE90F"),
+        new("cloud", "云存档", typeof(CloudSavesPage), "\uE753"),
+        new("settings", "设置", typeof(SettingsPage), "\uE713"),
+        new("installed", "已安装实例", typeof(VersionsPage), Leaf: "versions", Argument: "installed", Terms: "我的实例 已安装版本"),
+        new("seedmap", "种子地图", typeof(SeedMapPage), Leaf: "tools"),
+        new("projection", "3D 投影预览", typeof(ProjectionPage), Leaf: "tools", Terms: "结构"),
+        new("accounts", "游戏账户", typeof(AccountsPage), Terms: "角色 游戏账号 Microsoft 离线"),
+        new("skins", "游戏皮肤", typeof(AccountsPage), Argument: "", Terms: "外观 skin"),
+        new("xml-account", "XML 账户", typeof(SettingsPage), Leaf: "settings", Argument: "xml-account", Terms: "云账号 登录 注册"),
+        new("appearance", "外观设置", typeof(SettingsPage), Leaf: "settings", Argument: "appearance", Terms: "新版布局 主题 标题栏 导航 字体"),
+        new("general", "常规设置", typeof(SettingsPage), Leaf: "settings", Argument: "general", Terms: "游戏目录 Java 内存 Minecraft 启动后 在启动器窗口内游玩 内嵌 嵌入 后台等待 退出启动器 独立窗口"),
+        new("advanced", "高级设置", typeof(SettingsPage), Leaf: "settings", Argument: "advanced"),
+    ];
+
+    private readonly Dictionary<string, NavigationViewItem> _items = new();
+    private NavigationViewItem? _resources;
+    private bool _expandOnOpen;
+    private object? _parameter;
+    private PageBreadcrumb? _breadcrumb;
+    private WeakReference<Control>? _pageFocus;
+    private sealed record ReturnPoint(WeakReference<Control>? Focus, string? Name, string? SettingsCategory,
+        ResourceLibraryPage.CardPosition? LibraryPosition);
+
+    private static bool BelongsTo(DependencyObject? node, Page page)
+    {
+        for (; node != null; node = VisualTreeHelper.GetParent(node))
+            if (ReferenceEquals(node, page)) return true;
+        return false;
+    }
+    private readonly Stack<ReturnPoint> _sources = new();
+    private ReturnPoint? _pendingSource;
+
+    private void ApplyShell(bool modern)
+    {
+        string? focusedTag = null;
+        bool avatarFocused = false;
+        if (RootGrid.XamlRoot is { } root)
+        {
+            var focus = FocusManager.GetFocusedElement(root);
+            avatarFocused = Equals(focus, AccountButton) || Equals(focus, TitleBarAccountButton);
+            focusedTag = (focus as NavigationViewItem)?.Tag as string;
+        }
+        _newTitleBarActive = modern;
+        AccountHost.Visibility = modern ? Visibility.Collapsed : Visibility.Visible;
+        _pane.SetMode(modern);
+        NavView.MenuItems.Clear();
+        NavView.FooterMenuItems.Clear();
+        _items.Clear();
+        _resources = modern ? new NavigationViewItem
+        {
+            Content = "资源库", Tag = "resources", SelectsOnInvoked = false, Icon = new SymbolIcon(Symbol.Library)
+        } : null;
+        foreach (var route in Routes.Where(entry => entry.Glyph is not null))
+        {
+            var item = new NavigationViewItem { Content = route.Label, Tag = route.Tag, Icon = new FontIcon { Glyph = route.Glyph } };
+            _items.Add(route.Tag, item);
+            if (route.Resource && _resources is not null)
+            {
+                if (_resources.MenuItems.Count == 0) NavView.MenuItems.Add(_resources);
+                _resources.MenuItems.Add(item);
+            }
+            else if (route.Tag == "settings") NavView.FooterMenuItems.Add(item);
+            else NavView.MenuItems.Add(item);
+        }
+        SelectNavItem(CurrentLeaf());
+        if (avatarFocused || focusedTag is not null)
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (avatarFocused) (modern ? TitleBarAccountButton : AccountButton).Focus(FocusState.Programmatic);
+                else (GetNavItemAnchor(focusedTag!) as Control)?.Focus(FocusState.Programmatic);
+            });
+    }
+
+    private string? CurrentLeaf()
+    {
+        var pageType = ContentFrame.CurrentSourcePageType;
+        var argument = _parameter is ResourcePageTarget resource && pageType == typeof(ModsPage) ? resource.Route : _parameter;
+        var route = Routes.FirstOrDefault(entry => entry.Page == pageType && Equals(entry.Argument, argument))
+            ?? Routes.FirstOrDefault(entry => entry.Page == pageType);
+        return route?.Leaf ?? route?.Tag;
+    }
+
+    public static bool IsRouteAvailable(string tag) => Routes.Any(route => route.Tag == tag);
+
     public void NavigateTo(string tag, object? parameter = null)
     {
-        Type? target = tag switch
+        var route = Routes.FirstOrDefault(entry => entry.Tag == tag);
+        if (route is null) return;
+        if (route.Page == typeof(VersionsPage) && parameter is Guid versionInstanceId)
+            parameter = versionInstanceId.ToString("D");
+        parameter ??= route.Argument;
+        if (ContentFrame.CurrentSourcePageType == route.Page)
         {
-            "overview" => typeof(OverviewPage),
-            "versions" => typeof(VersionsPage),
-            "downloads" => typeof(DownloadsPage),
-            "mods" => typeof(ModsPage),
-            "relay" => typeof(RelayPage),
-            "community" => typeof(CommunityPage),
-            "tools" => typeof(ToolsPage),
-            "seedmap" => typeof(SeedMapPage),
-            "projection" => typeof(ProjectionPage),
-            "cloud" => typeof(CloudSavesPage),
-            "accounts" => typeof(AccountsPage),
-            "skins" => typeof(AccountsPage),
-            "settings" => typeof(SettingsPage),
-            _ => null
-        };
-
-        if (target is null) return;
-        Log.Info($"导航 → {tag}（当前 {ContentFrame.CurrentSourcePageType}）");
-
-        if (ContentFrame.CurrentSourcePageType != target)
-        {
-            bool ok;
-            try
+            if (ContentFrame.Content is AccountsPage accounts)
             {
-                NavigationTransitionInfo transition = new Windows.UI.ViewManagement.UISettings().AnimationsEnabled
-                    ? new EntranceNavigationTransitionInfo()
-                    : new SuppressNavigationTransitionInfo();
-                ok = ContentFrame.Navigate(target, tag == "skins" ? parameter as string ?? string.Empty : parameter, transition);
+                if (tag == "skins") accounts.ShowSkin(parameter as string);
+                else accounts.ShowAccounts();
+                return;
             }
-            catch (Exception ex) { Log.Fatal("Navigate", ex); return; }
-            Log.Info($"导航结果 {ok} → {ContentFrame.CurrentSourcePageType} / {ContentFrame.Content?.GetType().Name}");
+            // 同类资源或设置换参数时也要经过 Frame，返回栈保留原入口。
+            if (Equals(parameter, _parameter) && (route.Page != typeof(SettingsPage) ||
+                parameter is null || SettingsCategory(ContentFrame.Content as Page) == parameter as string))
+            {
+                if (ContentFrame.Content is VersionsPage versions) versions.ReselectRoute(parameter);
+                SelectNavItem(CurrentLeaf());
+                return;
+            }
         }
-        else if (ContentFrame.Content is AccountsPage accounts)
+        if (tag == "tools" && CurrentLeaf() == "tools" && ContentFrame.BackStack.LastOrDefault()?.SourcePageType == route.Page)
         {
-            if (tag == "skins") accounts.ShowSkin(parameter as string);
-            else if (tag == "accounts") accounts.ShowAccounts();
+            ContentFrame.GoBack();
+            return;
         }
+        NavigationTransitionInfo transition = WindowAppearance.NavigateWithMotion
+            ? new EntranceNavigationTransitionInfo() : new SuppressNavigationTransitionInfo();
+        try { ContentFrame.Navigate(route.Page, parameter, transition); }
+        catch (Exception ex) { Log.Fatal("Navigate", ex); }
+    }
 
-        SelectNavItem(NavigationTagForPage(ContentFrame.CurrentSourcePageType));
+    // SettingsPage 的原生分类选择器拥有子 Frame；沿用它自己的 SelectionChanged、缓存和页面生命周期。
+    private static readonly string[] SettingsCategories = ["general", "appearance", "xml-account", "advanced"];
+    private static NavigationView? CategoryNavigation(Page? page) => page is SettingsPage
+        ? page.FindName("CategoryNavigation") as NavigationView : null;
+    private static string? SettingsCategory(Page? page)
+    {
+        var category = CategoryNavigation(page);
+        int index = category?.SelectedItem is { } item ? category.MenuItems.IndexOf(item) : -1;
+        return index >= 0 && index < SettingsCategories.Length ? SettingsCategories[index] : null;
+    }
+
+    private void ApplySettingsCategory(Page page, string? key)
+    {
+        int index = Array.IndexOf(SettingsCategories, key);
+        if (index < 0 || CategoryNavigation(page) is not { } category) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(ContentFrame.Content, page) && Equals(_parameter, key)) category.SelectedItem = category.MenuItems[index];
+        });
+    }
+
+    private ReturnPoint CaptureSource()
+    {
+        Control? focus = RootGrid.XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
+        if (focus is MenuFlyoutItem || focus == TitleBarAccountButton || focus == AccountButton)
+            focus = _newTitleBarActive == true ? TitleBarAccountButton : AccountButton;
+        else if (ContentFrame.Content is Page page && !BelongsTo(focus, page) && _pageFocus?.TryGetTarget(out var previous) == true && BelongsTo(previous, page))
+            focus = previous;
+        var position = (ContentFrame.Content as ResourceLibraryPage)?.CapturePosition(focus);
+        return new(focus is null ? null : new(focus), focus?.Name, SettingsCategory(ContentFrame.Content as Page), position);
+    }
+
+    private void RestoreSource(Page page, ReturnPoint source)
+    {
+        if (!ReferenceEquals(ContentFrame.Content, page)) return;
+        if (page is ResourceLibraryPage library && source.LibraryPosition is { } position && library.RestorePosition(position)) return;
+        if (page is VersionsPage versions && versions.RestoresVisitFocus()) return;
+        if (source.SettingsCategory is { } key && CategoryNavigation(page) is { } category)
+            category.SelectedItem = category.MenuItems[Array.IndexOf(SettingsCategories, key)];
+        if (source.Focus?.TryGetTarget(out var focus) == true && focus.IsLoaded && focus.Visibility == Visibility.Visible &&
+            focus is not NavigationViewItem && focus.Focus(FocusState.Programmatic)) return;
+        if (!string.IsNullOrEmpty(source.Name) && page.FindName(source.Name) is Control { IsLoaded: true, IsEnabled: true } named && named.Focus(FocusState.Programmatic)) return;
+        if (RootGrid.XamlRoot is { } root && BelongsTo(FocusManager.GetFocusedElement(root) as DependencyObject, page)) return;
+        if (NavView.SelectedItem is NavigationViewItem { IsLoaded: true } item && item.Focus(FocusState.Programmatic)) return;
+        (FocusManager.FindFirstFocusableElement(page) as Control)?.Focus(FocusState.Programmatic);
     }
 
     private void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
     {
-        if (args.InvokedItemContainer is not NavigationViewItem { Tag: string tag }) return;
-        NavigateTo(tag);
+        if (args.InvokedItemContainer is NavigationViewItem { Tag: string tag } && tag != "resources") NavigateTo(tag);
     }
-
-    private void NavView_BackRequested(NavigationView sender, NavigationViewBackRequestedEventArgs args)
-    {
-        if (!ContentFrame.CanGoBack) return;
-
-        try
-        {
-            ContentFrame.GoBack();
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("导航返回失败：" + ex.Message);
-        }
-    }
-
-    private static string? NavigationTagForPage(Type? pageType) => pageType switch
-    {
-        null => null,
-        _ when pageType == typeof(OverviewPage) => "overview",
-        _ when pageType == typeof(VersionsPage) => "versions",
-        _ when pageType == typeof(DownloadsPage) => "downloads",
-        _ when pageType == typeof(ModsPage) => "mods",
-        _ when pageType == typeof(RelayPage) => "relay",
-        _ when pageType == typeof(CommunityPage) => "community",
-        _ when pageType == typeof(ToolsPage) => "tools",
-        _ when pageType == typeof(SeedMapPage) => "tools",
-        _ when pageType == typeof(ProjectionPage) => "tools",
-        _ when pageType == typeof(CloudSavesPage) => "cloud",
-        _ when pageType == typeof(SettingsPage) => "settings",
-        _ => null,
-    };
 
     private void SelectNavItem(string? tag)
     {
-        foreach (var obj in NavView.MenuItems)
-        {
-            if (obj is NavigationViewItem nvi && (nvi.Tag as string) == tag)
-            {
-                NavView.SelectedItem = nvi;
-                return;
-            }
-        }
-
-        foreach (var obj in NavView.FooterMenuItems)
-        {
-            if (obj is NavigationViewItem nvi && (nvi.Tag as string) == tag)
-            {
-                NavView.SelectedItem = nvi;
-                return;
-            }
-        }
-
-        // 账户 / 皮肤没有侧栏入口（从左下角头像进去）：清掉高亮，
-        // 否则点了头像之后侧栏还停在「概览」上，看起来像没切走。
-        NavView.SelectedItem = null;
+        NavigationViewItem? item = tag is not null ? _items.GetValueOrDefault(tag) : null;
+        bool nested = item is not null && _resources?.MenuItems.Contains(item) == true;
+        _expandOnOpen = nested && !NavView.IsPaneOpen;
+        if (nested && NavView.IsPaneOpen) _resources!.IsExpanded = true;
+        NavView.SelectedItem = item;
     }
+
+    private void PinPane_Click(object sender, RoutedEventArgs args) => _pane.Pin();
+
+    internal void BreadcrumbChanged(PageBreadcrumb breadcrumb)
+    {
+        if (breadcrumb.IsLoaded && ReferenceEquals(breadcrumb.TryGetOwner(), ContentFrame.Content)) _breadcrumb = breadcrumb;
+        else if (_breadcrumb == breadcrumb) _breadcrumb = null;
+        UpdateBackButton();
+    }
+
+    private bool HasDetailParent => _breadcrumb is { CanReturn: true } && ReferenceEquals(_breadcrumb.TryGetOwner(), ContentFrame.Content);
+    private void UpdateBackButton() => NavView.IsBackEnabled = HasDetailParent || ContentFrame.CanGoBack;
+
+    private MenuFlyout? _accountMenu;
+
+    private bool CloseShellPopup()
+    {
+        if (CompactSearchBox.IsSuggestionListOpen) CompactSearchBox.IsSuggestionListOpen = false;
+        else if (TitleBarSearchBox.IsSuggestionListOpen) TitleBarSearchBox.IsSuggestionListOpen = false;
+        else if (CompactSearchFlyout.IsOpen) CompactSearchFlyout.Hide();
+        else if (_accountMenu?.IsOpen == true) _accountMenu.Hide();
+        else return false;
+        return true;
+    }
+
+    private bool GoBack()
+    {
+        if (CloseShellPopup()) return true;
+        if (RootGrid.XamlRoot is null || _pane.HasPopup(RootGrid.XamlRoot)) return false;
+        _pane.DismissTemporary();
+        try
+        {
+            if (HasDetailParent && ContentFrame.Content is not SeedMapPage) _breadcrumb!.ReturnToParent();
+            else if (ContentFrame.CanGoBack)
+            {
+                ContentFrame.GoBack();
+                if (ContentFrame.Content is VersionsPage versions) versions.FocusAfterShellBack();
+            }
+            else if (HasDetailParent) _breadcrumb!.ReturnToParent();
+            else return false;
+            return true;
+        }
+        catch (Exception ex) { Log.Warn("导航返回失败：" + ex.Message); return false; }
+    }
+
+    private void NavView_BackRequested(NavigationView sender, NavigationViewBackRequestedEventArgs args) => GoBack();
+    private void BackShortcut_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args) =>
+        args.Handled = GoBack();
+
+    private void Root_KeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        if (args.Key != VirtualKey.Escape || args.Handled) return;
+        if (CloseShellPopup()) { args.Handled = true; return; }
+        if (!_pane.HasPopup(RootGrid.XamlRoot)) args.Handled = _pane.DismissTemporary() || GoBack();
+    }
+
+    private void SearchShortcut_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        if (_pane.HasPopup(RootGrid.XamlRoot)) return;
+        args.Handled = true;
+        if (_newTitleBarActive == true) TitleBarSearchBox.Focus(FocusState.Keyboard);
+        else CompactSearchFlyout.ShowAt(_items["overview"]);
+    }
+
+    private void CompactSearch_Opened(object sender, object args) => CompactSearchBox.Focus(FocusState.Keyboard);
+
+    private static IEnumerable<Route> SearchRoutes(string text)
+    {
+        string query = text.Trim();
+        return Routes.Where(route => (route.Label + " " + route.Terms + " " + route.Tag).Contains(query, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void ShellSearch_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
+        UiList.Fill(sender, SearchRoutes(sender.Text).Select(route => route.Label));
+        sender.IsSuggestionListOpen = sender.Items.Count > 0;
+    }
+
+    private void ShellSearch_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        if (string.IsNullOrWhiteSpace(args.QueryText) && args.ChosenSuggestion is null) return;
+        var route = Routes.FirstOrDefault(entry => entry.Label == (args.ChosenSuggestion as string ?? args.QueryText.Trim()))
+            ?? SearchRoutes(args.QueryText).FirstOrDefault();
+        if (route is null) { Toast("没有找到匹配的页面或设置。"); return; }
+        if (sender == CompactSearchBox) CompactSearchFlyout.Hide();
+        sender.IsSuggestionListOpen = false;
+        sender.Text = string.Empty;
+        OpenCommand(route.Tag);
+    }
+
+    private void OpenCommand(string tag)
+    {
+        NavigateTo(tag);
+        if (ContentFrame.Content is not Page page) return;
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            if (!ReferenceEquals(ContentFrame.Content, page) || !page.IsLoaded) return;
+            var target = CategoryNavigation(page)?.SelectedItem as Control ?? FocusManager.FindFirstFocusableElement(page) as Control;
+            target?.Focus(FocusState.Programmatic);
+        });
+    }
+
+    private readonly ToolTip _themeTip;
 
     private void UpdateThemeButton()
     {
@@ -514,7 +835,7 @@ public sealed partial class MainWindow : Window
         bool dark = ThemeService.IsDark;
         TitleBarThemeIcon.Glyph = dark ? "\uE708" : "\uE706";
         string target = dark ? "浅色" : "深色";
-        ToolTipService.SetToolTip(TitleBarThemeButton, $"切换到{target}主题");
+        _themeTip.Content = $"切换到{target}主题";
         AutomationProperties.SetName(TitleBarThemeButton, $"切换到{target}主题");
     }
 
@@ -572,22 +893,20 @@ public sealed partial class MainWindow : Window
 
     public void RemoveTransientLayer(FrameworkElement element) => RootGrid.Children.Remove(element);
 
-    /// <summary>巡览气泡要指向的侧栏项。取不到容器就退回到整个侧栏。</summary>
+    /// <summary>巡览与键盘定位都使用真实叶项；嵌套项在定位前打开所属面板和分组。</summary>
     public FrameworkElement? GetNavItemAnchor(string tag)
     {
-        foreach (var obj in NavView.MenuItems)
+        if (tag == "resources") return _resources ?? _items.GetValueOrDefault("resource-library");
+        var route = Routes.FirstOrDefault(entry => entry.Tag == tag);
+        if (route?.Page == typeof(AccountsPage)) return _newTitleBarActive == true ? TitleBarAccountButton : AccountButton;
+        if (route is null || !_items.TryGetValue(route.Leaf ?? tag, out var item)) return null;
+        if (_resources?.MenuItems.Contains(item) == true)
         {
-            if (obj is NavigationViewItem item && (item.Tag as string) == tag)
-                return NavView.ContainerFromMenuItem(item) as FrameworkElement ?? NavView;
+            NavView.IsPaneOpen = true;
+            _resources.IsExpanded = true;
+            NavView.UpdateLayout();
         }
-
-        foreach (var obj in NavView.FooterMenuItems)
-        {
-            if (obj is NavigationViewItem item && (item.Tag as string) == tag)
-                return NavView.ContainerFromMenuItem(item) as FrameworkElement ?? NavView;
-        }
-
-        return NavView;
+        return item;
     }
 
     // ================= 服务器：公告 / 强制更新 =================
@@ -901,7 +1220,8 @@ public sealed partial class MainWindow : Window
             Content = new StackPanel { Spacing = 12, Children = { head, bar, detail } }
         };
         FontService.ApplyToDialog(dialog);
-        dialog.Closing += (_, e) => e.Cancel = true;   // 下载中不许关
+        bool finished = false;
+        dialog.Closing += (_, e) => e.Cancel = !finished;
 
         _ = dialog.ShowAsync();
 
@@ -929,6 +1249,7 @@ public sealed partial class MainWindow : Window
             var problem = UpdateService.Verify(file, info);
             if (problem is not null)
             {
+                finished = true;
                 try { dialog.Hide(); } catch { }
                 Toast(problem, true);
                 return false;
@@ -936,19 +1257,22 @@ public sealed partial class MainWindow : Window
 
             bar.IsIndeterminate = false;
             bar.Value = 100;
-            detail.Text = "校验通过，正在替换并重启…";
-            head.Text = "马上就好";
+            detail.Text = "正在等待下载、房间与游戏记录完成…";
+            head.Text = "文件校验通过";
 
             // 给界面一帧时间把「正在重启」显示出来
             await Task.Delay(300);
 
-            if (!UpdateService.ApplyUpdateNow(file, out var message))
+            var (applied, message) = await UpdateService.ApplyWhenSafeAsync(file, _windowLifetime.Token);
+            if (!applied)
             {
+                finished = true;
                 try { dialog.Hide(); } catch { }
                 Toast("自动更新没成功：" + message, true);
                 return false;
             }
 
+            finished = true;
             try { dialog.Hide(); } catch { }
 
             // 新版本已经拉起来了，这里直接走人（WinUI 的 Exit 偶尔退不干净，加一层兜底）
@@ -963,6 +1287,7 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             Log.Error("Update", ex);
+            finished = true;
             try { dialog.Hide(); } catch { }
             var firstLine = ex.Message.Split(Environment.NewLine)[0];
             Toast("下载更新失败：" + firstLine, true);
@@ -1031,15 +1356,6 @@ public sealed partial class MainWindow : Window
         return false;
     }
 
-    /// <summary>登录后把本地头像补传到服务器（只在本地有图、且用户愿意的情况下）。</summary>
-    private async Task SyncLocalAvatarAsync()
-    {
-        var path = AppState.Settings.ServerAvatarPath ?? AppState.Settings.AvatarPath;
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
-
-        await LinxAccountService.UploadAvatarAsync(path, default);
-    }
-
     /// <summary>打开官方服务器的网页端（账号管理、公告、版本发布都在那）。</summary>
     public void OpenServerWeb()
     {
@@ -1070,86 +1386,50 @@ public sealed partial class MainWindow : Window
     }
 
     // ================= 账号 =================
+    private void DisplayAvatarChanged(string accountId) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!_windowLifetime.IsCancellationRequested && AccountService.CaptureCurrent()?.AccountId == accountId) RefreshAccountUi();
+    });
+
+    private void AccountChanged() => DispatcherQueue.TryEnqueue(RefreshAccountUi);
+
     public void RefreshAccountUi()
     {
-        // XML 账号（服务器）优先显示：它是人的账号，进游戏用的正版/离线是另一层
-        bool serverLogged = LinxAccountService.IsLoggedIn;
-
-        var name = serverLogged
-            ? LinxAccountService.DisplayName
-            : AccountService.DisplayName;
-
+        var xml = LinxAccountService.CapturePrincipal();
+        var game = AccountService.CaptureCurrent();
+        string name = game?.Name ?? xml?.UserName ?? "未选择游戏角色";
         AccountName.Text = name;
-        AccountSubtitle.Text = serverLogged
-            ? "XML 账号"
-            : (AccountService.IsMicrosoft ? "正版账号" : "离线账号");
-
-        AvatarText.Text = name.Length > 0 ? name[..1].ToUpperInvariant() : "S";
-        ApplyAvatar();
+        AccountSubtitle.Text = game?.IsMicrosoft == true ? "正版账号"
+            : game is not null ? "离线账号" : xml is not null ? "XML 账户" : "游戏账户";
+        AvatarText.Text = name.Length > 0 ? name[..1].ToUpperInvariant() : "?";
+        ApplyAvatar(xml, game);
     }
 
-    /// <summary>正版角色头像：缓存里有就直接用，没有就后台拉一次（mc-heads）。</summary>
-    private async Task LoadMicrosoftAvatarAsync()
+    private long _avatarGeneration;
+
+    private async void ApplyAvatar(XmlPrincipal? xml, GameIdentity? game)
     {
+        long generation = ++_avatarGeneration;
+        AvatarBrush.ImageSource = null;
+        AvatarImage.Visibility = Visibility.Collapsed;
+        AvatarText.Visibility = Visibility.Visible;
         try
         {
-            if (!AccountService.IsMicrosoft) return;
-
-            var file = await AccountService.EnsureAvatarAsync(default);
-            if (file is not null) ApplyAvatarFile(file);
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("头像加载失败：" + ex.Message);
-        }
-    }
-
-    private async void ApplyAvatar()
-    {
-        try
-        {
-            var settings = AppState.Settings;
-
-            // 1. 服务器（XML）账号有自己的头像：它是独立身份，优先显示
-            if (LinxAccountService.IsLoggedIn)
+            if (game is null && xml is not null)
             {
-                var serverPath = settings.ServerAvatarPath;
-                if (!string.IsNullOrWhiteSpace(serverPath) && File.Exists(serverPath))
-                {
-                    ApplyAvatarFile(serverPath!);
-                    return;
-                }
-            }
-            else
-            {
-                // 2. 当前游戏账户的皮肤：本地渲染出头像（正版 / 离线都走这条路）
-                //    这样换皮肤、换账户，角上的头像会立刻跟着变，也不再依赖 mc-heads。
-                var skin = await AccountService.GetAvatarAsync(60);
-                if (skin is not null)
-                {
-                    AvatarBrush.ImageSource = skin;
-                    AvatarImage.Visibility = Visibility.Visible;
-                    AvatarText.Visibility = Visibility.Collapsed;
-                    return;
-                }
-            }
-
-            // 3. 用户自己挑的图片
-            if (!string.IsNullOrWhiteSpace(settings.AvatarPath) && File.Exists(settings.AvatarPath))
-            {
-                ApplyAvatarFile(settings.AvatarPath!);
+                var path = AppState.Settings.ServerAvatarPath;
+                if (File.Exists(path) && LinxAccountService.IsCurrent(xml)) ApplyAvatarFile(path!);
                 return;
             }
-
-            // 4. 什么都没有：回到首字母
-            AvatarBrush.ImageSource = null;
-            AvatarImage.Visibility = Visibility.Collapsed;
-            AvatarText.Visibility = Visibility.Visible;
+            if (game is null) return;
+            var skin = await SkinService.GetDisplayAvatarAsync(game.AccountId, 60);
+            if (skin is null || generation != _avatarGeneration || _windowLifetime.IsCancellationRequested ||
+                AccountService.CaptureCurrent() != game) return;
+            AvatarBrush.ImageSource = skin;
+            AvatarImage.Visibility = Visibility.Visible;
+            AvatarText.Visibility = Visibility.Collapsed;
         }
-        catch (Exception ex)
-        {
-            Log.Error("Avatar", ex);
-        }
+        catch (Exception ex) { Log.Error("Avatar", ex); }
     }
 
     private void ApplyAvatarFile(string path)
@@ -1175,181 +1455,9 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>选一张本地图片当头（复制到配置目录，原图删了也不影响）。</summary>
-    private async Task<bool> PickAvatarAsync()
-    {
-        try
-        {
-            var picker = new FileOpenPicker();
-            InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
-            foreach (var ext in new[] { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp" })
-                picker.FileTypeFilter.Add(ext);
-
-            var file = await picker.PickSingleFileAsync();
-            if (file is null) return false;
-
-            Directory.CreateDirectory(Paths.AppData);
-            var dest = Path.Combine(Paths.AppData, "avatar" + Path.GetExtension(file.Name).ToLowerInvariant());
-            File.Copy(file.Path, dest, true);
-
-            AppState.Settings.AvatarPath = dest;
-            SettingsService.Save();
-            ApplyAvatar();
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Log.Error("Avatar", ex);
-            Toast("选头像失败：" + ex.Message.Split('\n')[0], true);
-            return false;
-        }
-    }
-
-    private void ClearAvatar()
-    {
-        AppState.Settings.AvatarPath = null;
-        SettingsService.Save();
-        ApplyAvatar();
-    }
-
-    // ================= 正版登录 =================
-
-    /// <summary>
-    /// 微软设备码登录：弹出代码 → 用户去网页输入 → 后台轮询 → 串 Xbox / Minecraft 令牌。
-    /// 链路跟 PCL2 一致（PCL 的 client_id 是私有的，这里用公开的 Xbox 客户端 ID）。
-    /// </summary>
-    public async Task<bool> MicrosoftLoginAsync()
-    {
-        var codeText = new TextBlock
-        {
-            FontSize = 26,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            IsTextSelectionEnabled = true,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Text = "······"
-        };
-
-        var status = new TextBlock
-        {
-            FontSize = 13,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("SecondaryTextBrush"),
-            Text = "正在向微软申请登录代码…"
-        };
-
-        var linkButton = new Button
-        {
-            Content = "打开登录网页",
-            HorizontalAlignment = HorizontalAlignment.Center,
-            IsEnabled = false
-        };
-
-        var content = new StackPanel
-        {
-            Spacing = 12,
-            MinWidth = 380,
-            Children =
-            {
-                new TextBlock
-                {
-                    Text = "在浏览器里打开下面的网址，输入这串代码登录（登录完成后这个窗口会自动继续）：",
-                    FontSize = 13,
-                    TextWrapping = TextWrapping.Wrap
-                },
-                codeText,
-                linkButton,
-                status
-            }
-        };
-
-        var dialog = new ContentDialog
-        {
-            XamlRoot = Content.XamlRoot,
-            Title = "使用 Microsoft 账号登录",
-            Content = content,
-            CloseButtonText = "取消"
-        };
-
-        FontService.ApplyToDialog(dialog);
-
-        var cts = new CancellationTokenSource();
-        dialog.Closed += (_, _) => cts.Cancel();
-
-        try
-        {
-            _ = dialog.ShowAsync();
-        }
-        catch (Exception ex)
-        {
-            Log.Error("MsLoginDialog", ex);
-        }
-
-        try
-        {
-            var info = await MsAuthService.StartDeviceCodeAsync(cts.Token);
-
-            codeText.Text = info.UserCode;
-            status.Text = "等待你在网页上完成登录…（代码 15 分钟内有效）";
-            linkButton.IsEnabled = true;
-            string url = info.VerificationUri;
-            linkButton.Click += (_, _) => OpenUrl(url);
-            OpenUrl(url);
-
-            var progress = new Progress<string>(msg => status.Text = msg);
-            var (msAccess, refresh) = await MsAuthService.PollDeviceCodeAsync(info, progress, cts.Token);
-
-            status.Text = "登录成功，正在换取 Xbox / Minecraft 令牌…";
-            var account = await MsAuthService.ChainAsync(msAccess, refresh, cts.Token);
-
-            AccountService.Apply(account);
-            SettingsService.Save();
-
-            status.Text = "正在获取角色头像…";
-            await AccountService.EnsureAvatarAsync(cts.Token);
-
-            dialog.Hide();
-            RefreshAccountUi();
-            Toast($"已登录正版账号「{account.Name}」");
-            await WaitDialogClosedAsync(dialog);
-            return true;
-        }
-        catch (OperationCanceledException)
-        {
-            try { dialog.Hide(); } catch { }
-            await WaitDialogClosedAsync(dialog);
-            return false;
-        }
-        catch (Exception ex)
-        {
-            Log.Error("MsLogin", ex);
-            status.Text = "登录失败：" + ex.Message;
-            codeText.Text = "";
-            linkButton.IsEnabled = false;
-            // ★ 失败时对话框要留着让用户读原因，但必须等它关掉再返回：
-            //   否则下一步（向导）马上开新对话框会撞上「Only a single ContentDialog」。
-            await WaitDialogClosedAsync(dialog);
-            return false;
-        }
-    }
-
-    /// <summary>等一个 ContentDialog 真正从可视树里消失。</summary>
-    private static async Task WaitDialogClosedAsync(ContentDialog dialog)
-    {
-        for (int i = 0; i < 600 && dialog.IsLoaded; i++)
-            await Task.Delay(50);
-    }
-
-    private static void OpenUrl(string url)
-    {
-        try
-        {
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("打开网页失败：" + ex.Message);
-        }
-    }
+    /// <summary>账号管理与向导的交互授权入口。业务操作自行持有并复核其目标身份。</summary>
+    public async Task<bool> MicrosoftLoginAsync() =>
+        await GameAccountDialog.SignInAsync(RootGrid.XamlRoot, null, _windowLifetime.Token) is not null;
 
     // ================= 账号对话框 =================
 
@@ -1360,553 +1468,23 @@ public sealed partial class MainWindow : Window
         return Task.CompletedTask;
     }
 
-    public void AccountButton_Click(object sender, RoutedEventArgs e) => NavigateTo("accounts");
-
-    /// <summary>
-    /// 账号面板：三块内容
-    ///   1. Microsoft 账号（正版）—— 决定进游戏时用谁的 UUID / 令牌
-    ///   2. XML 账号—— 联机、流量额度都用它，名字和头像独立设置
-    ///   3. 离线账号 —— 不登录任何账号时的游戏内名字
-    /// </summary>
-    private async Task BuildAccountDialogAsync()
+    public void AccountButton_Click(object sender, RoutedEventArgs e)
     {
-        var s = AppState.Settings;
-        var hasMs = !string.IsNullOrEmpty(s.MsRefreshToken);
-        var serverLogged = LinxAccountService.IsLoggedIn;
-
-        // 当前用哪个身份进游戏
-        var mode = AccountService.IsMicrosoft ? "ms" : "offline";
-
-        // ---------- 离线账号 ----------
-        var nameBox = new TextBox
+        if (sender is not Button button) return;
+        var menu = new MenuFlyout();
+        _accountMenu = menu;
+        menu.Closed += (_, _) => { if (_accountMenu == menu) _accountMenu = null; };
+        foreach (string tag in new[] { "accounts", "xml-account" })
         {
-            Text = s.PlayerName,
-            PlaceholderText = "1–16 个字符，支持中文",
-            MaxLength = 16
-        };
-
-        var pickButton = new Button { Content = "选择图片…", FontSize = 13 };
-        var resetButton = new HyperlinkButton { Content = "用首字母", FontSize = 13 };
-        var avatarHint = new TextBlock
-        {
-            Text = "没设置图片时用名字首字母。正版账号会优先显示角色头像。",
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("SecondaryTextBrush")
-        };
-
-        // ---------- XML 账号 ----------
-        var serverUserBox = new TextBox { PlaceholderText = "用户名（3–24 位）", Width = 170 };
-        var serverPassBox = new PasswordBox { PlaceholderText = "密码（至少 6 位）", Width = 170 };
-        var serverEmailBox = new TextBox { PlaceholderText = "邮箱（QQ / 163 / 126…）", Width = 200 };
-        var serverCodeBox = new TextBox { PlaceholderText = "邮箱验证码", Width = 110, MaxLength = 6 };
-        var serverSendCodeBtn = new Button { Content = "发送验证码" };
-        var serverLoginBtn = new Button { Content = "登录" };
-        var serverRegisterBtn = new Button { Content = "注册" };
-        var serverLogoutBtn = new HyperlinkButton { Content = "退出 XML 账号" };
-        var serverPickAvatarBtn = new Button { Content = "换头像…", FontSize = 13 };
-
-        var serverStatus = new TextBlock
-        {
-            FontSize = 12.5,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("SecondaryTextBrush"),
-            Text = serverLogged ? $"已登录：{LinxAccountService.DisplayName}" : "未登录。联机大厅和云端存档要用它。"
-        };
-
-        var serverGuestPanel = new StackPanel { Spacing = 8 };
-        serverGuestPanel.Children.Add(new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Children = { serverUserBox, serverPassBox, serverLoginBtn }
-        });
-        serverGuestPanel.Children.Add(new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Children = { serverEmailBox, serverCodeBox, serverSendCodeBtn, serverRegisterBtn }
-        });
-        serverGuestPanel.Children.Add(new TextBlock
-        {
-            Text = "注册要邮箱验证（只支持国内邮箱）；老账号填完用户名密码直接登录。",
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("SecondaryTextBrush")
-        });
-
-        var serverManageBtn = new HyperlinkButton { Content = "管理账号" };
-        serverManageBtn.Click += (_, _) => OpenServerWeb();
-
-        var serverMemberPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Visibility = serverLogged ? Visibility.Visible : Visibility.Collapsed,
-            Children = { serverPickAvatarBtn, serverManageBtn, serverLogoutBtn }
-        };
-
-        if (serverLogged) serverGuestPanel.Visibility = Visibility.Collapsed;
-
-        // ---------- 正版 ----------
-        var msLoginButton = new Button { Content = "使用 Microsoft 账号登录", MinWidth = 0 };
-        var msLogoutButton = new HyperlinkButton
-        {
-            Content = "退出正版账号",
-            Visibility = AccountService.IsMicrosoft ? Visibility.Visible : Visibility.Collapsed
-        };
-
-        var msStatus = new TextBlock
-        {
-            FontSize = 12.5,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("SecondaryTextBrush"),
-            Text = AccountService.IsMicrosoft
-                ? $"已登录：{s.MsName}"
-                : (hasMs ? $"上次登录过 {s.MsName}，点保存就切回正版。" : "还没登录过微软账号。")
-        };
-
-        // ---------- 两个选择卡 ----------
-        var brand = ThemeService.Brush("BrandBrush");
-        var divider = ThemeService.Brush("DividerBrush");
-        var secondary = (SolidColorBrush)ThemeService.Brush("SecondaryTextBrush");
-        var brandWash = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(18, 0, 168, 142));
-
-        // 先声明后赋值：MakeChoice 里的 lambda 会引用它们，
-        // 直接 var 声明在下面会撞 CS0165「使用了未赋值的局部变量」。
-        StackPanel msPanel = null!, offlinePanel = null!;
-        var dots = new Dictionary<string, (Border Card, Ellipse Core)>();
-        var choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-
-        (Border card, TextBlock sub) MakeChoice(string tag, string title, string? subtitle)
-        {
-            var ring = new Ellipse
-            {
-                Width = 16,
-                Height = 16,
-                StrokeThickness = 1.5,
-                Stroke = divider
-            };
-            var core = new Ellipse
-            {
-                Width = 8,
-                Height = 8,
-                Fill = brand,
-                Visibility = Visibility.Collapsed
-            };
-            var dotHost = new Grid { Width = 16, Height = 16 };
-            dotHost.Children.Add(ring);
-            dotHost.Children.Add(core);
-
-            var titleText = new TextBlock
-            {
-                Text = title,
-                FontSize = 13.5,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
-            };
-            var subText = new TextBlock
-            {
-                Text = subtitle ?? "",
-                FontSize = 12,
-                MaxWidth = 148,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Foreground = secondary
-            };
-
-            var col = new StackPanel { Spacing = 3, Children = { titleText, subText } };
-            var row = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 10,
-                VerticalAlignment = VerticalAlignment.Center,
-                Children = { dotHost, col }
-            };
-
-            var card = new Border
-            {
-                Width = 198,
-                Padding = new Thickness(12, 10, 12, 10),
-                CornerRadius = new CornerRadius(10),
-                BorderThickness = new Thickness(1),
-                BorderBrush = divider,
-                Child = row
-            };
-            CardAppearance.SetIsCard(card, true);
-
-            card.Tapped += (_, _) => SelectMode(tag);
-            dots[tag] = (card, core);
-            return (card, subText);
+            var route = Routes.First(entry => entry.Tag == tag);
+            string name = tag == "accounts" ? AccountService.DisplayName
+                : LinxAccountService.CapturePrincipal()?.UserName ?? "未登录";
+            var item = new MenuFlyoutItem { Text = $"{route.Label} · {name}" };
+            item.Click += (_, _) => OpenCommand(tag);
+            menu.Items.Add(item);
         }
-
-        var (msCard, msSub) = MakeChoice("ms", "Microsoft 正版",
-            AccountService.IsMicrosoft ? s.MsName : (hasMs ? s.MsName + "（未启用）" : "未登录"));
-        var (offlineCard, offlineSub) = MakeChoice("offline", "离线账号", s.PlayerName);
-
-        choices.Children.Add(msCard);
-        choices.Children.Add(offlineCard);
-
-        // ---------- 详情区 ----------
-        msPanel = new StackPanel
-        {
-            Spacing = 8,
-            Children = { msStatus, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { msLoginButton, msLogoutButton } } }
-        };
-
-        offlinePanel = new StackPanel
-        {
-            Spacing = 8,
-            Children =
-            {
-                new TextBlock { Text = "游戏里用的名字", FontSize = 13 },
-                nameBox,
-                avatarHint,
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { pickButton, resetButton } }
-            }
-        };
-
-        void SelectMode(string tag)
-        {
-            mode = tag;
-
-            foreach (var pair in dots)
-            {
-                var on = pair.Key == tag;
-                pair.Value.Card.BorderBrush = on ? brand : divider;
-                pair.Value.Card.BorderThickness = new Thickness(on ? 1.5 : 1);
-                pair.Value.Card.Background = on ? brandWash : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                pair.Value.Core.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
-            }
-
-            msPanel.Visibility = tag == "ms" ? Visibility.Visible : Visibility.Collapsed;
-            offlinePanel.Visibility = tag == "offline" ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        // ---------- 对话框 ----------
-        var dialog = new ContentDialog
-        {
-            XamlRoot = Content.XamlRoot,
-            Title = "账号",
-            Content = new StackPanel
-            {
-                Spacing = 12,
-                MinWidth = 420,
-                Children =
-                {
-                    new TextBlock
-                    {
-                        Text = "用哪个身份进游戏",
-                        FontSize = 12.5,
-                        Foreground = secondary
-                    },
-                    choices,
-                    msPanel,
-                    offlinePanel,
-                    Divider(),
-                    new Expander
-                    {
-                        Header = serverLogged
-                            ? $"XML 账号（联机服务）· 已登录 {LinxAccountService.DisplayName}"
-                            : "XML 账号（联机服务）· 未登录",
-                        IsExpanded = false,
-                        HorizontalAlignment = HorizontalAlignment.Stretch,
-                        Content = new StackPanel
-                        {
-                            Spacing = 8,
-                            Children = { serverStatus, serverGuestPanel, serverMemberPanel }
-                        }
-                    }
-                }
-            },
-            PrimaryButtonText = "保存",
-            CloseButtonText = "关闭",
-            DefaultButton = ContentDialogButton.Primary
-        };
-
-        FontService.ApplyToDialog(dialog);
-
-        // 主按钮跟品牌色走：ContentDialog 的按钮吃的是这几支 Accent 资源，
-        // 直接改 PrimaryButtonStyle 会被模板里的 ThemeResource 盖掉。
-        var brandBrush = ThemeService.Brush("BrandBrush");
-        var brandHover = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 0, 150, 128));
-        var brandPress = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 0, 132, 112));
-        var whiteBrush = new SolidColorBrush(Microsoft.UI.Colors.White);
-
-        dialog.Resources["AccentButtonBackground"] = brandBrush;
-        dialog.Resources["AccentButtonBackgroundPointerOver"] = brandHover;
-        dialog.Resources["AccentButtonBackgroundPressed"] = brandPress;
-        dialog.Resources["AccentButtonForeground"] = whiteBrush;
-        dialog.Resources["AccentButtonForegroundPointerOver"] = whiteBrush;
-        dialog.Resources["AccentButtonForegroundPressed"] = whiteBrush;
-
-        SelectMode(mode);
-
-        // ---------- 事件 ----------
-        msLoginButton.Click += async (_, _) =>
-        {
-            dialog.Hide();
-            await Task.Delay(250);
-            await MicrosoftLoginAsync();
-        };
-
-        msLogoutButton.Click += async (_, _) =>
-        {
-            dialog.Hide();
-            await Task.Delay(240);
-
-            var confirm = new ContentDialog
-            {
-                XamlRoot = Content.XamlRoot,
-                Title = "退出正版账号？",
-                Content = "退出后会用离线账号启动，下次要重新走一遍微软登录。",
-                PrimaryButtonText = "退出",
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Close
-            };
-            FontService.ApplyToDialog(confirm);
-
-            if (await confirm.ShowAsync() == ContentDialogResult.Primary)
-            {
-                AccountService.Logout();
-                RefreshAccountUi();
-                Toast("已退出正版账号");
-            }
-            else
-            {
-                await Task.Delay(220);
-                await BuildAccountDialogAsync();
-            }
-        };
-
-        // 发送验证码：倒计时跟着服务端的 60 秒冷却走
-        var codeTimer = DispatcherQueue.CreateTimer();
-        codeTimer.Interval = TimeSpan.FromSeconds(1);
-        codeTimer.IsRepeating = true;
-        var cooldown = 0;
-        codeTimer.Tick += (_, _) =>
-        {
-            cooldown--;
-            if (cooldown <= 0)
-            {
-                cooldown = 0;
-                codeTimer.Stop();
-                serverSendCodeBtn.IsEnabled = true;
-                serverSendCodeBtn.Content = "发送验证码";
-            }
-            else
-            {
-                serverSendCodeBtn.Content = $"重发({cooldown}s)";
-            }
-        };
-
-        serverSendCodeBtn.Click += async (_, _) =>
-        {
-            var email = serverEmailBox.Text.Trim();
-            if (!email.Contains('@'))
-            {
-                serverStatus.Text = "先填一个邮箱（只支持 QQ / 163 / 126 这类国内邮箱）。";
-                return;
-            }
-
-            serverSendCodeBtn.IsEnabled = false;
-            serverStatus.Text = "正在发送验证码…";
-            try
-            {
-                var (message, _) = await LinxAccountService.SendEmailCodeAsync(email, "register", default);
-                if (message.Contains("已发送") || message.Contains("发送成功"))
-                {
-                    serverStatus.Text = $"验证码已发到 {email}，10 分钟内有效。";
-                    cooldown = 60;
-                    codeTimer.Start();
-                }
-                else
-                {
-                    serverStatus.Text = message;
-                    serverSendCodeBtn.IsEnabled = true;
-                }
-            }
-            catch (Exception ex)
-            {
-                serverStatus.Text = "发送失败：" + ex.Message;
-                serverSendCodeBtn.IsEnabled = true;
-            }
-        };
-
-        serverLoginBtn.Click += async (_, _) =>
-        {
-            var user = serverUserBox.Text.Trim();
-            var pass = serverPassBox.Password;
-
-            if (user.Length < 3 || pass.Length < 6)
-            {
-                serverStatus.Text = "用户名至少 3 位，密码至少 6 位。";
-                return;
-            }
-
-            serverStatus.Text = "正在登录…";
-            try
-            {
-                var result = await LinxAccountService.LoginAsync(user, pass, null, default);
-                if (result.LoggedIn)
-                {
-                    serverStatus.Text = "登录成功：" + LinxAccountService.DisplayName;
-                    serverGuestPanel.Visibility = Visibility.Collapsed;
-                    serverMemberPanel.Visibility = Visibility.Visible;
-                    RefreshAccountUi();
-                    return;
-                }
-
-                if (result.NeedCode)
-                {
-                    // 服务端开了邮箱二次验证：这轮补验证码再登一次
-                    var code = serverCodeBox.Text.Trim();
-                    if (code.Length < 4)
-                    {
-                        serverStatus.Text = result.Hint ?? "这个账号要先过邮箱验证，把验证码填上再点登录。";
-                        return;
-                    }
-
-                    var again = await LinxAccountService.LoginAsync(user, pass, code, default);
-                    if (again.LoggedIn)
-                    {
-                        serverStatus.Text = "登录成功：" + LinxAccountService.DisplayName;
-                        serverGuestPanel.Visibility = Visibility.Collapsed;
-                        serverMemberPanel.Visibility = Visibility.Visible;
-                        RefreshAccountUi();
-                        return;
-                    }
-
-                    serverStatus.Text = again.Hint ?? "验证码不对。";
-                    return;
-                }
-
-                serverStatus.Text = result.Hint ?? "登录失败。";
-            }
-            catch (Exception ex)
-            {
-                serverStatus.Text = "登录失败：" + ex.Message;
-            }
-        };
-
-        serverRegisterBtn.Click += async (_, _) =>
-        {
-            var user = serverUserBox.Text.Trim();
-            var pass = serverPassBox.Password;
-            var email = serverEmailBox.Text.Trim();
-            var code = serverCodeBox.Text.Trim();
-
-            if (user.Length < 3 || pass.Length < 6)
-            {
-                serverStatus.Text = "用户名至少 3 位，密码至少 6 位。";
-                return;
-            }
-
-            if (!email.Contains('@'))
-            {
-                serverStatus.Text = "注册需要邮箱（只支持国内邮箱）。";
-                return;
-            }
-
-            if (code.Length < 4)
-            {
-                serverStatus.Text = "先点「发送验证码」，把收到的 6 位验证码填上。";
-                return;
-            }
-
-            serverRegisterBtn.IsEnabled = false;
-            serverStatus.Text = "正在注册…";
-            try
-            {
-                var message = await LinxAccountService.RegisterAsync(user, pass, email, code, default);
-                if (string.IsNullOrWhiteSpace(message))
-                {
-                    serverStatus.Text = "注册成功，已自动登录：" + LinxAccountService.DisplayName;
-                    serverGuestPanel.Visibility = Visibility.Collapsed;
-                    serverMemberPanel.Visibility = Visibility.Visible;
-                    RefreshAccountUi();
-                }
-                else
-                {
-                    serverStatus.Text = message;
-                }
-            }
-            catch (Exception ex)
-            {
-                serverStatus.Text = "注册失败：" + ex.Message;
-            }
-            finally
-            {
-                serverRegisterBtn.IsEnabled = true;
-            }
-        };
-
-        serverLogoutBtn.Click += (_, _) =>
-        {
-            LinxAccountService.Logout();
-            serverStatus.Text = "已退出 XML 账号。";
-            serverGuestPanel.Visibility = Visibility.Visible;
-            serverMemberPanel.Visibility = Visibility.Collapsed;
-            RefreshAccountUi();
-        };
-
-        serverPickAvatarBtn.Click += async (_, _) =>
-        {
-            var path = await PickImageAsync("server-avatar");
-            if (path is null) return;
-
-            s.ServerAvatarPath = path;
-            SettingsService.Save();
-            RefreshAccountUi();
-
-            var uploaded = await LinxAccountService.UploadAvatarAsync(path, default);
-            Toast(uploaded ? "XML 账号头像已更新（已同步到服务器）" : "XML 账号头像已更新（同步到服务器失败，稍后会重试）");
-        };
-
-        pickButton.Click += async (_, _) => await PickAvatarAsync();
-        resetButton.Click += (_, _) =>
-        {
-            ClearAvatar();
-            resetButton.Content = "已恢复首字母";
-        };
-
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-        {
-            var name = nameBox.Text.Trim();
-            if (string.IsNullOrEmpty(name)) name = "Steve";
-
-            s.PlayerName = name;
-
-            if (mode == "ms")
-            {
-                if (hasMs)
-                {
-                    AccountService.SwitchToMicrosoft();
-                    Toast($"已切换到正版账号 {s.MsName}");
-                }
-                else
-                {
-                    AccountService.UseOffline();
-                    Toast("还没登录过微软账号，先用离线账号启动。");
-                }
-            }
-            else
-            {
-                AccountService.UseOffline();
-                Toast($"离线账号已改为「{name}」");
-            }
-
-            SettingsService.Save();
-            RefreshAccountUi();
-            offlineSub.Text = name;
-            msSub.Text = AccountService.IsMicrosoft ? s.MsName : (hasMs ? s.MsName + "（未启用）" : "未登录");
-        }
+        menu.ShowAt(button);
     }
-
-    private static Border Divider() => new()
-    {
-        Height = 1,
-        Margin = new Thickness(0, 6, 0, 2),
-        Background = ThemeService.Brush("DividerBrush")
-    };
 
     /// <summary>选一张图片复制到配置目录，返回新路径；取消返回 null。</summary>
     public async Task<string?> PickImageAsync(string fileNamePrefix)
@@ -1965,86 +1543,43 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            _toast?.IsOpen = false;
-            var drift = new TranslateTransform { Y = 70 };
-            _toast = new InfoBar
+            if (Content is not Grid host) return;
+            if (_toast != null) host.Children.Remove(_toast);
+            double amount = WindowAppearance.MotionAmount;
+            var drift = new TranslateTransform { Y = 24 * amount };
+            var notice = new InfoBar
             {
                 Severity = error ? InfoBarSeverity.Error : InfoBarSeverity.Success,
-                Message = message,
-                IsOpen = true,
-                IsClosable = false,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 0, 28, 24),
-                RenderTransform = drift,
-                Opacity = 0,
+                Message = message, IsOpen = true, IsClosable = false,
+                VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 0, 28, 24), RenderTransform = drift,
                 FontFamily = FontService.BodyFont
             };
-
-            if (Content is Grid g)
+            _toast = notice;
+            Grid.SetRowSpan(notice, 2);
+            host.Children.Add(notice);
+            FontService.Apply(notice);
+            if (amount > 0)
             {
-                Grid.SetRowSpan(_toast, 2);
-                g.Children.Add(_toast);
-                FontService.Apply(_toast);
-
-                // Q 弹：从右下角下方 70 DIP 弹上来，过冲一点再回落
-                var sb = new Storyboard();
-                var slide = new DoubleAnimation
-                {
-                    To = 0,
-                    Duration = new Duration(TimeSpan.FromMilliseconds(620)),
-                    EasingFunction = new BackEase { Amplitude = 0.55, EasingMode = EasingMode.EaseOut }
-                };
+                var motion = new Storyboard();
+                var slide = new DoubleAnimation { To = 0, Duration = TimeSpan.FromMilliseconds(250 * amount),
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
                 Storyboard.SetTarget(slide, drift);
                 Storyboard.SetTargetProperty(slide, "Y");
-                sb.Children.Add(slide);
-
-                var fade = new DoubleAnimation
-                {
-                    To = 1,
-                    Duration = new Duration(TimeSpan.FromMilliseconds(180))
-                };
-                Storyboard.SetTarget(fade, _toast);
-                Storyboard.SetTargetProperty(fade, "Opacity");
-                sb.Children.Add(fade);
-                sb.Begin();
-                var timer = DispatcherQueue.CreateTimer();
-                timer.Interval = TimeSpan.FromSeconds(2.6);
-                timer.Tick += (_, _) =>
-                {
-                    timer.Stop();
-                    if (_toast is null) return;
-
-                    // 退场：向下滑 + 淡出，动画结束再真正关掉，不再瞬间消失
-                    var exit = new Storyboard();
-                    var fadeOut = new DoubleAnimation
-                    {
-                        To = 0,
-                        Duration = new Duration(TimeSpan.FromMilliseconds(260))
-                    };
-                    Storyboard.SetTarget(fadeOut, _toast);
-                    Storyboard.SetTargetProperty(fadeOut, "Opacity");
-                    exit.Children.Add(fadeOut);
-
-                    var sink = new DoubleAnimation
-                    {
-                        To = 26,
-                        Duration = new Duration(TimeSpan.FromMilliseconds(260)),
-                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
-                    };
-                    Storyboard.SetTarget(sink, drift);
-                    Storyboard.SetTargetProperty(sink, "Y");
-                    exit.Children.Add(sink);
-
-                    exit.Completed += (_, _) =>
-                    {
-                        if (_toast is not null) _toast.IsOpen = false;
-                    };
-                    exit.Begin();
-                };
-                timer.Start();
+                motion.Children.Add(slide);
+                motion.Begin();
             }
+            var timer = DispatcherQueue.CreateTimer();
+            timer.Interval = TimeSpan.FromSeconds(2.6);
+            timer.IsRepeating = false;
+            timer.Tick += (_, _) =>
+            {
+                if (_toast != notice) return;
+                host.Children.Remove(notice);
+                _toast = null;
+            };
+            timer.Start();
         }
-        catch { }
+        catch (Exception ex) { Log.Warn("显示提示失败：" + ex.Message); }
     }
 }

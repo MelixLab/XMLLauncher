@@ -8,6 +8,16 @@ namespace LinxLauncher.Controls;
 /// <remarks>默认按内容换行；设置 ItemMinWidth 后用于首页、联机和工具箱的等宽卡片。</remarks>
 public sealed partial class AdaptiveWrapPanel : Panel
 {
+    private const double CardWidth = 242;
+    private const double CardMinHeight = 258;
+
+    public static readonly DependencyProperty UseFixedCardSizeProperty = DependencyProperty.Register(
+        nameof(UseFixedCardSize), typeof(bool), typeof(AdaptiveWrapPanel),
+        new PropertyMetadata(false, (sender, _) => ((AdaptiveWrapPanel)sender).InvalidateMeasure()));
+
+    /// <summary>卡片以 242 × 258 DIP 为基准靠左换行；窄窗可收窄，较高内容可撑高整行。</summary>
+    public bool UseFixedCardSize { get => (bool)GetValue(UseFixedCardSizeProperty); set => SetValue(UseFixedCardSizeProperty, value); }
+
     public static readonly DependencyProperty SpacingProperty = DependencyProperty.Register(
         nameof(Spacing), typeof(double), typeof(AdaptiveWrapPanel),
         new PropertyMetadata(8d, (sender, _) => ((AdaptiveWrapPanel)sender).InvalidateMeasure()));
@@ -33,9 +43,16 @@ public sealed partial class AdaptiveWrapPanel : Panel
 
     private double Gap => double.IsFinite(Spacing) ? Math.Max(0, Spacing) : 0;
 
-    private (int Columns, double Width) GetColumns(double width)
+    private (int Columns, double Width) GetColumns(double width, int visibleCount)
     {
         int limit = Math.Max(1, MaxColumns);
+        if (UseFixedCardSize)
+        {
+            int count = Math.Clamp(visibleCount, 1, limit);
+            if (!double.IsFinite(width)) return (count, CardWidth);
+            int fit = (int)Math.Clamp(Math.Floor((width + Gap) / (CardWidth + Gap)), 1, count);
+            return (fit, Math.Min(width, CardWidth));
+        }
         double minimum = Math.Max(1, ItemMinWidth);
         if (!double.IsFinite(width)) return (limit, minimum);
         width = Math.Max(0, width);
@@ -46,13 +63,13 @@ public sealed partial class AdaptiveWrapPanel : Panel
     private Size LayoutCards(double width, bool arrange)
     {
         var padding = ContentPadding;
-        var (columns, itemWidth) = GetColumns(Math.Max(0, width - padding.Left - padding.Right));
         var visible = Children.Where(child => child.Visibility != Visibility.Collapsed).ToList();
+        var (columns, itemWidth) = GetColumns(Math.Max(0, width - padding.Left - padding.Right), visible.Count);
         double y = padding.Top;
         for (int start = 0; start < visible.Count; start += columns)
         {
             int count = Math.Min(columns, visible.Count - start);
-            double height = 0;
+            double height = UseFixedCardSize ? CardMinHeight : 0;
             for (int column = 0; column < count; column++)
             {
                 var child = visible[start + column];
@@ -70,7 +87,7 @@ public sealed partial class AdaptiveWrapPanel : Panel
 
     protected override Size MeasureOverride(Size availableSize)
     {
-        if (ItemMinWidth > 0) return LayoutCards(availableSize.Width, false);
+        if (UseFixedCardSize || ItemMinWidth > 0) return LayoutCards(availableSize.Width, false);
         double x = 0, y = 0, height = 0, width = 0;
         foreach (var child in Children)
         {
@@ -91,7 +108,7 @@ public sealed partial class AdaptiveWrapPanel : Panel
 
     protected override Size ArrangeOverride(Size finalSize)
     {
-        if (ItemMinWidth > 0)
+        if (UseFixedCardSize || ItemMinWidth > 0)
         {
             LayoutCards(finalSize.Width, true);
             return finalSize;

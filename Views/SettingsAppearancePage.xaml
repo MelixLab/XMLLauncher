@@ -1,6 +1,6 @@
 <?xml version="1.0" ?>
 <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:controls="using:LinxLauncher.Controls" x:Class="LinxLauncher.Views.SettingsAppearancePage" NavigationCacheMode="Required" Background="Transparent">
-    <ScrollViewer Style="{StaticResource SettingsScrollStyle}">
+    <ContentControl Style="{StaticResource PageScrollViewportStyle}">
         <Grid Padding="0,16,0,24">
             <StackPanel Spacing="28">
                 <StackPanel>
@@ -118,23 +118,59 @@
                             </controls:SettingsRow>
                         </Border>
                         <Border Style="{StaticResource SettingsItemCardStyle}">
-                            <controls:SettingsRow IconGlyph="&#xE790;" Title="全局直角（beta）"
+                            <controls:SettingsRow IconGlyph="&#xE790;" Title="统一边角"
                                                   Description="统一卡片、按钮、输入框和下拉框等组件的边角。">
                                 <controls:SettingsRow.Editor>
                                     <ToggleSwitch x:Name="GlobalCardShapeSwitch" Toggled="GlobalCardShape_Toggled"
-                                                  AutomationProperties.Name="全局直角（beta）"/>
+                                                  AutomationProperties.Name="统一边角"/>
                                 </controls:SettingsRow.Editor>
                             </controls:SettingsRow>
                         </Border>
                     </StackPanel>
                 </StackPanel>
-                <StackPanel>
-                    <TextBlock Text="标题栏" Style="{StaticResource SettingsGroupHeadingStyle}"/>
+                <Border Style="{StaticResource SettingsItemCardStyle}">
+                    <StackPanel Spacing="8">
+                        <ComboBox x:Name="RadiusPreset" Header="圆角预设" SelectionChanged="LayoutOption_Changed">
+                            <ComboBoxItem Content="直角"/><ComboBoxItem Content="小 · 4"/><ComboBoxItem Content="中 · 8"/><ComboBoxItem Content="大 · 16"/><ComboBoxItem Content="自定义"/>
+                        </ComboBox>
+                        <Slider x:Name="RadiusSlider" Header="圆角半径（DIP）" Minimum="0" Maximum="24" StepFrequency="1" ValueChanged="LayoutValue_Changed"/>
+                    </StackPanel>
+                </Border>
+                <StackPanel Spacing="4">
+                    <TextBlock Text="密度与动画" Style="{StaticResource SettingsGroupHeadingStyle}"/>
                     <Border Style="{StaticResource SettingsItemCardStyle}">
-                        <controls:SettingsRow IconGlyph="&#xE737;" Title="使用新版 TitleBar（beta）" Description="提供更现代、功能更强大的标题栏体验。">
+                        <StackPanel Spacing="12">
+                            <ComboBox x:Name="DensityBox" Header="卡片密度" SelectionChanged="LayoutOption_Changed">
+                                <ComboBoxItem Content="紧凑"/><ComboBoxItem Content="标准"/><ComboBoxItem Content="宽松"/>
+                            </ComboBox>
+                            <ComboBox x:Name="MotionBox" Header="动画级别" SelectionChanged="LayoutOption_Changed">
+                                <ComboBoxItem Content="关闭"/><ComboBoxItem Content="减少"/><ComboBoxItem Content="完整"/>
+                            </ComboBox>
+                            <Slider x:Name="MotionSlider" Header="动画强度（%）" Minimum="0" Maximum="100" StepFrequency="5" ValueChanged="LayoutValue_Changed"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <StackPanel Spacing="4">
+                    <TextBlock Text="窗口壁纸" Style="{StaticResource SettingsGroupHeadingStyle}"/>
+                    <Border Style="{StaticResource SettingsItemCardStyle}">
+                        <StackPanel Spacing="12">
+                            <TextBlock x:Name="WallpaperFile" TextWrapping="Wrap"/>
+                            <controls:AdaptiveWrapPanel Spacing="8"><Button Content="选择图片" Click="WallpaperPick_Click"/><Button Content="清除图片" Click="WallpaperClear_Click"/></controls:AdaptiveWrapPanel>
+                            <ComboBox x:Name="WallpaperFill" Header="填充方式" SelectionChanged="WallpaperChoice_Changed"><ComboBoxItem Content="裁剪填满"/><ComboBoxItem Content="完整显示"/><ComboBoxItem Content="拉伸"/></ComboBox>
+                            <Slider x:Name="WallpaperOpacity" Header="壁纸不透明度（%）" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="WallpaperValue_Changed"/>
+                            <ToggleSwitch x:Name="WallpaperNavigation" Header="覆盖导航栏" Toggled="Wallpaper_Toggled"/>
+                            <ToggleSwitch x:Name="WallpaperInactive" Header="窗口失焦时淡化" Toggled="Wallpaper_Toggled"/>
+                            <controls:AdaptiveWrapPanel Spacing="8"><Button x:Name="WallpaperSave" Content="保存壁纸" Click="WallpaperSave_Click"/><Button x:Name="WallpaperDiscard" Content="放弃预览" Click="WallpaperDiscard_Click"/></controls:AdaptiveWrapPanel>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock Text="窗口布局" Style="{StaticResource SettingsGroupHeadingStyle}"/>
+                    <Border Style="{StaticResource SettingsItemCardStyle}">
+                        <controls:SettingsRow x:Name="LayoutSettingRow" IconGlyph="&#xE737;" Title="使用新版布局" Description="在标题栏搜索和切换账户，在导航栏展开资源库。">
                             <controls:SettingsRow.Editor>
                                 <ToggleSwitch x:Name="NewTitleBarSwitch" Toggled="NewTitleBar_Toggled"
-                                              AutomationProperties.Name="使用新版 TitleBar（beta）"/>
+                                              AutomationProperties.Name="使用新版布局"/>
                             </controls:SettingsRow.Editor>
                         </controls:SettingsRow>
                     </Border>
@@ -151,5 +187,5 @@
                 </StackPanel>
             </StackPanel>
         </Grid>
-    </ScrollViewer>
+    </ContentControl>
 </Page>

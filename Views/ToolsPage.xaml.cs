@@ -24,7 +24,6 @@ public sealed partial class ToolsPage : Page
     public ToolsPage()
     {
         InitializeComponent();
-        ToolCardsHost.AddHandler(UIElement.PointerMovedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler(ToolCards_PointerMoved), true);
         SizeChanged += (_, _) => UpdateContentPadding();
         Loaded += (_, _) =>
         {
@@ -41,20 +40,6 @@ public sealed partial class ToolsPage : Page
 
     private void UpdateContentPadding() => PageContent.Padding = ActualWidth < 640
         ? new Thickness(16, 20, 16, 24) : new Thickness(32, 28, 32, 24);
-
-    private void ToolCards_PointerMoved(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
-    {
-        foreach (var card in ToolCardsHost.Children.OfType<Controls.FeatureCard>())
-        {
-            var point = e.GetCurrentPoint(card).Position;
-            card.UpdateReveal(point.X, point.Y);
-        }
-    }
-
-    private void ToolCards_PointerExited(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
-    {
-        foreach (var card in ToolCardsHost.Children.OfType<Controls.FeatureCard>()) card.ResetReveal();
-    }
 
     private static void Toast(string msg) => MainWindow.Instance?.Toast(msg);
 
@@ -145,58 +130,54 @@ public sealed partial class ToolsPage : Page
 
     /* ==================== 缓存清理 ==================== */
 
-    private void RefreshCache()
-    {
-        CacheCard.Status = "清掉临时文件和旧日志备份，不动版本和存档";
-    }
+    private void RefreshCache() => CacheCard.Status = "按磁盘查看可释放空间与保留项目";
 
-    private void CacheClean_Click(object sender, RoutedEventArgs e)
+    private async void CacheClean_Click(object sender, RoutedEventArgs e)
     {
+        if (sender is not Button button) return;
+        button.IsEnabled = false;
         try
         {
-            long freed = 0;
-            var removed = 0;
-
-            var appData = Paths.AppData;
-            foreach (var pattern in new[] { "*.tmp", "*.oldlog", "launcher.log.*" })
-            {
-                foreach (var f in Directory.GetFiles(appData, pattern))
-                {
-                    try
-                    {
-                        freed += new FileInfo(f).Length;
-                        File.Delete(f);
-                        removed++;
-                    }
-                    catch { }
-                }
-            }
-
-            var temp = Path.Combine(Path.GetTempPath(), "LinxLauncher");
-            if (Directory.Exists(temp))
-            {
-                try
-                {
-                    foreach (var f in Directory.GetFiles(temp, "*", SearchOption.AllDirectories))
-                    {
-                        try { freed += new FileInfo(f).Length; } catch { }
-                    }
-                    Directory.Delete(temp, true);
-                    removed++;
-                }
-                catch { }
-            }
-
-            CacheCard.Status = removed > 0
-                ? $"清掉 {removed} 项，释放 {freed / 1024.0 / 1024.0:F1} MB"
-                : "没有可清理的临时文件";
-            Toast(removed > 0 ? $"已清理，释放 {freed / 1024.0 / 1024.0:F1} MB" : "很干净，没什么可清的。");
+            if (await ConfirmCacheCleanupAsync(XamlRoot) is string summary) CacheCard.Status = summary;
         }
-        catch (Exception ex)
-        {
-            Toast("清理失败：" + ex.Message);
-        }
+        catch (Exception ex) { Toast("清理未完成：" + ex.Message); }
+        finally { button.IsEnabled = true; }
     }
+
+    internal static async Task<string?> ConfirmCacheCleanupAsync(XamlRoot root, Guid? taskId = null)
+    {
+        var preview = await Task.Run(() => CacheCleanupService.Preview(taskId));
+        var details = new StringBuilder();
+        foreach (var volume in preview.GroupBy(i => i.VolumeKey))
+        {
+            int physical = volume.Where(i => i.Skip == null).Select(i => i.Stamp!.Identity).Distinct().Count();
+            details.AppendLine($"{volume.First().Volume}　{physical:N0} 个可清理物理文件，预计释放 {volume.Sum(i => i.Reclaimable):N0} 字节");
+            foreach (var item in volume)
+            {
+                string amount = item.Skip ?? $"逻辑 {item.Stamp!.Length:N0} 字节，可释放 {item.Reclaimable:N0} 字节";
+                details.AppendLine($"{item.Category}　{item.Path}\n{amount}");
+            }
+            details.AppendLine();
+        }
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root, Title = "清理预览", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close,
+            PrimaryButtonText = preview.Any(i => i.Skip == null) ? "清理所列文件" : "", Content = CacheDetails(details.Length == 0 ? "没有可清理的文件" : details.ToString())
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return null;
+        var result = await Task.Run(() => CacheCleanupService.Execute(preview, taskId));
+        string summary = $"已清理 {result.Removed.Count:N0} 个文件，释放 {result.Released:N0} 字节，跳过 {result.Skipped.Count:N0} 个预览项目";
+        details.Clear();
+        foreach (var volume in result.Removed.GroupBy(i => i.VolumeKey)) details.AppendLine($"{volume.First().Volume}　释放 {volume.Sum(i => i.Reclaimable):N0} 字节");
+        foreach (var item in result.Skipped) details.AppendLine($"{item.Path}　{item.Skip}");
+        await new ContentDialog { XamlRoot = root, Title = summary, Content = CacheDetails(details.ToString()), CloseButtonText = "关闭" }.ShowAsync();
+        return summary;
+    }
+
+    private static ScrollViewer CacheDetails(string text) => new()
+    {
+        MaxHeight = 360, Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true }
+    };
 
     /* ==================== 模组汉化 ==================== */
 

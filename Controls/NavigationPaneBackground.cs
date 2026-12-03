@@ -8,17 +8,19 @@ using WinRT;
 
 namespace LinxLauncher.Controls;
 
-/// <summary>展开背景随原生面板一起裁剪、滑动，收起的图标栏始终透出窗口材质。</summary>
+/// <summary>仅在原生面板展开并覆盖正文时绘制主题底色。</summary>
 internal sealed class NavigationPaneBackground
 {
     private readonly NavigationView _navigation;
-    private readonly UISettings _uiSettings = new();
-    private readonly AccessibilitySettings _accessibilitySettings = new();
+    private readonly Image _wallpaper = new() { IsHitTestVisible = false };
     private readonly BrushTransition _themeTransition = new()
     {
         Duration = TimeSpan.FromMilliseconds(250),
     };
     private Grid? _paneRoot;
+    private SplitView? _splitView;
+    private long _displayModeToken;
+    private long _openToken;
     private Border? _background;
     private string? _missingElement;
 
@@ -26,14 +28,25 @@ internal sealed class NavigationPaneBackground
     {
         _navigation = navigation;
         navigation.Loaded += (_, _) => ConnectTheme();
-        navigation.Unloaded += (_, _) => ThemeService.AppearanceChanged -= AppearanceChanged;
-        navigation.PaneOpening += (_, _) => SetOpen(true);
-        navigation.PaneClosing += (_, _) => SetOpen(false);
+        navigation.Unloaded += (_, _) =>
+        {
+            ThemeService.AppearanceChanged -= AppearanceChanged;
+            DetachSplitView();
+        };
+        navigation.PaneOpening += (_, _) => EnsureBackground();
         navigation.PaneClosed += (_, _) => UpdateBackground(false);
         if (navigation.IsLoaded) ConnectTheme();
     }
 
-    public static void Attach(NavigationView navigation) => _ = new NavigationPaneBackground(navigation);
+    public static NavigationPaneBackground Attach(NavigationView navigation) => new(navigation);
+
+    internal void SetWallpaper(ImageSource? image, Stretch stretch, double opacity)
+    {
+        _wallpaper.Source = image;
+        _wallpaper.Stretch = stretch;
+        _wallpaper.Opacity = opacity;
+        _wallpaper.Visibility = image != null && opacity > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     private void ConnectTheme()
     {
@@ -52,7 +65,8 @@ internal sealed class NavigationPaneBackground
 
         bool shouldAnimate = animate && _navigation.IsLoaded && _navigation.IsPaneOpen
             && _background.Opacity > 0
-            && _uiSettings.AnimationsEnabled && !_accessibilitySettings.HighContrast;
+            && WindowAppearance.MotionAmount > 0;
+        _themeTransition.Duration = TimeSpan.FromMilliseconds(250 * WindowAppearance.MotionAmount);
         _background.BackgroundTransition = shouldAnimate ? _themeTransition : null;
         if (shouldAnimate && _background.Background is SolidColorBrush current && current.Color == source.Color) return;
 
@@ -80,30 +94,49 @@ internal sealed class NavigationPaneBackground
             return;
         }
         _missingElement = null;
+        if (_splitView != splitView)
+        {
+            DetachSplitView();
+            _splitView = splitView;
+            _displayModeToken = splitView.RegisterPropertyChangedCallback(SplitView.DisplayModeProperty, (_, _) => UpdateOpacity(false));
+            _openToken = splitView.RegisterPropertyChangedCallback(SplitView.IsPaneOpenProperty, (_, _) => UpdateOpacity(true));
+            UpdateOpacity(false);
+        }
         if (paneRoot == _paneRoot) return;
 
+        if (_wallpaper.Parent is Panel previous) previous.Children.Remove(_wallpaper);
         _paneRoot = paneRoot;
         _background = new Border
         {
             CornerRadius = paneRoot.CornerRadius,
             IsHitTestVisible = false,
-            Opacity = _navigation.IsPaneOpen ? 1 : 0,
             OpacityTransition = new ScalarTransition(),
         };
+        UpdateOpacity(false);
         UpdateBackground(false);
 
         // PaneRoot 自身的裁剪和位移动画会带着背景走；不要放进会突然变窄的菜单布局网格。
         paneRoot.Children.Insert(0, _background);
+        paneRoot.Children.Insert(1, _wallpaper);
     }
 
-    private void SetOpen(bool open)
+    private void DetachSplitView()
     {
-        EnsureBackground();
-        if (_background is null) return;
+        if (_splitView is null) return;
+        _splitView.UnregisterPropertyChangedCallback(SplitView.DisplayModeProperty, _displayModeToken);
+        _splitView.UnregisterPropertyChangedCallback(SplitView.IsPaneOpenProperty, _openToken);
+        _splitView = null;
+    }
 
-        // 使用隐式透明度过渡：反向操作会从当前动画值继续，不停表、不换画笔。
-        _background.OpacityTransition.Duration = TimeSpan.FromMilliseconds(open ? 200 : 100);
-        _background.Opacity = open ? 1 : 0;
+    private void UpdateOpacity(bool animate)
+    {
+        if (_background is null || _splitView is null) return;
+        bool overlay = _splitView.DisplayMode is SplitViewDisplayMode.Overlay or SplitViewDisplayMode.CompactOverlay;
+        bool visible = overlay && _splitView.IsPaneOpen;
+        _background.OpacityTransition.Duration = animate && overlay
+            ? TimeSpan.FromMilliseconds((visible ? 200 : 100) * WindowAppearance.MotionAmount)
+            : TimeSpan.Zero;
+        _background.Opacity = visible ? 1 : 0;
     }
 
     private void ReportMissingElement(string name)
@@ -113,7 +146,7 @@ internal sealed class NavigationPaneBackground
         Log.Warn("导航栏展开背景未就绪：找不到模板节点 " + name + "，将在面板切换时重试。");
     }
 
-    private static FrameworkElement? FindElement(DependencyObject root, string name)
+    internal static FrameworkElement? FindElement(DependencyObject root, string name)
     {
         for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
         {

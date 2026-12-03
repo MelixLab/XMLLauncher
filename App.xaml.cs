@@ -1,10 +1,36 @@
-﻿using System;
+using System;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using LinxLauncher.Services;
 
 namespace LinxLauncher;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        if (args.Length > 0 && args[0] == SessionRecorder.Switch)
+            return args.Length == 2 && Guid.TryParseExact(args[1], "N", out var id)
+                ? SessionRecorder.RunChildAsync(id).GetAwaiter().GetResult() : 2;
+        // Match the installed Windows App SDK initializer order before entering its generated XAML main.
+#if XML_SDK_BOOTSTRAP
+        Microsoft.Windows.ApplicationModel.DynamicDependency.BootstrapCS.AutoInitialize.AccessWindowsAppSDK();
+#endif
+#if XML_SDK_DEPLOYMENT
+        Microsoft.Windows.ApplicationModel.WindowsAppRuntime.DeploymentManagerCS.AutoInitialize.AccessWindowsAppSDK();
+#endif
+#if XML_SDK_REGFREE
+        Microsoft.Windows.Foundation.UndockedRegFreeWinRTCS.AutoInitialize.AccessWindowsAppSDK();
+#endif
+#if XML_SDK_COMPATIBILITY
+        Microsoft.Windows.ApplicationModel.WindowsAppRuntime.Compatibility.AutoInitialize.ConfigureRuntimeCompatibility();
+#endif
+        XamlGeneratedProgram.XamlGeneratedMain();
+        return 0;
+    }
+}
 
 public partial class App : Application
 {
@@ -58,7 +84,9 @@ public partial class App : Application
         }
 
         MainWin = new MainWindow();
+        MainWin.AppWindow.Closing += (_, e) => { if (!GameSession.CanClose()) e.Cancel = true; };
         MainWin.Activate();
+        _ = GameSession.RecoverAsync();
         if (SeedMapDiagnostics.TestRoot is not null)
             UI.TryEnqueue(async () => await SeedMapDiagnostics.RunAsync((MainWindow)MainWin));
 

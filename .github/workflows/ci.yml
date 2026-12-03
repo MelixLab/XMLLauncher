@@ -54,7 +54,7 @@ jobs:
         run: dotnet restore LinxLauncher.WinUI.csproj -p:Platform=x64 -r win-x64 --source https://api.nuget.org/v3/index.json
 
       - name: Build
-        run: dotnet build LinxLauncher.WinUI.csproj -c ${{ matrix.configuration }} -p:Platform=x64 --no-restore -o artifacts/build/${{ matrix.configuration }}
+        run: dotnet build LinxLauncher.WinUI.csproj -c ${{ matrix.configuration }} -p:Platform=x64 -p:GenerateRuntimeConfigDevFile=false --no-restore -o artifacts/build/${{ matrix.configuration }}
 
       - name: Verify build output
         run: ./tools/Assert-Distribution.ps1 -OutputDirectory artifacts/build/${{ matrix.configuration }} -ManifestPath artifacts/build-${{ matrix.configuration }}.csv

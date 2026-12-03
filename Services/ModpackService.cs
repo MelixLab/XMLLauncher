@@ -13,14 +13,14 @@ using LinxLauncher.Models;
 namespace LinxLauncher.Services;
 
 /// <summary>Modrinth 客户端整合包：先在临时目录准备，成功后才发布独立实例。</summary>
-public static class ModpackService
+public static partial class ModpackService
 {
     public sealed record PackFile(string Path, long Size, string Sha512, string Sha1, string[] Urls, bool Optional);
     public sealed record Pack(string Name, string Version, string Minecraft, LoaderKind Loader,
         string LoaderVersion, IReadOnlyList<PackFile> Files);
     private const long MaxFile = 2L * 1024 * 1024 * 1024;
     private const long MaxTotal = 20L * 1024 * 1024 * 1024;
-    private static readonly SemaphoreSlim ImportGate = new(1, 1);
+
 
     public static Pack Inspect(string archivePath)
     {
@@ -72,10 +72,9 @@ public static class ModpackService
             var hashes = file.GetProperty("hashes");
             var sha512 = hashes.TryGetProperty("sha512", out var h512) ? h512.GetString() ?? "" : "";
             var sha1 = hashes.TryGetProperty("sha1", out var h1) ? h1.GetString() ?? "" : "";
-            if (!ValidHash(sha512, 128) && !ValidHash(sha1, 40)) throw new IOException("文件缺少有效校验值：" + path);
+            if (!ValidHash(sha512, 128) || !ValidHash(sha1, 40)) throw new IOException("文件缺少有效校验值：" + path);
             var urls = file.GetProperty("downloads").EnumerateArray().Select(u => u.GetString() ?? "").ToArray();
-            if (urls.Length == 0 || urls.Any(u => !Uri.TryCreate(u, UriKind.Absolute, out var uri) || uri.Scheme != "https"))
-                throw new IOException("文件下载地址必须使用 HTTPS：" + path);
+            urls = urls.Where(PublicPackUrl).Distinct().ToArray();
             var optional = file.TryGetProperty("env", out env) && env.TryGetProperty("client", out client)
                 && client.GetString() == "optional";
             files.Add(new PackFile(path, size, sha512, sha1, urls, optional));
@@ -97,89 +96,12 @@ public static class ModpackService
     public static async Task<string> ImportAsync(string archivePath, string instanceName, bool includeOptional,
         IProgress<InstallProgress>? progress, CancellationToken ct)
     {
-        ValidateSegment(instanceName);
-        await ImportGate.WaitAsync(ct);
-        var staging = Path.Combine(Paths.CacheDir, "modpack-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            var pack = Inspect(archivePath);
-            var dest = Paths.VersionDir(instanceName);
-            if (Directory.Exists(dest) || File.Exists(dest)) throw new IOException("已存在同名实例，请换一个名称。");
-            Directory.CreateDirectory(staging);
-            var files = pack.Files.Where(f => includeOptional || !f.Optional).ToList();
-            int count = 0;
-            foreach (var file in files)
-            {
-                ct.ThrowIfCancellationRequested();
-                progress?.Report(new InstallProgress { Stage = "整合包文件", Indeterminate = true,
-                    Message = $"{++count}/{files.Count} · {file.Path}" });
-                var target = SafePath(staging, file.Path);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                Exception? last = null;
-                foreach (var url in file.Urls)
-                {
-                    try
-                    {
-                        long received = 0;
-                        await Http.DownloadToFileAsync(url, target, bytes =>
-                        {
-                            received += bytes;
-                            if (received > MaxFile) throw new IOException("下载文件超出大小限制。");
-                            progress?.Report(new InstallProgress { Stage = "整合包文件", Indeterminate = true,
-                                Message = $"{count}/{files.Count} · {file.Path} · {received / 1048576d:0.0} MB" });
-                        }, ct);
-                        if (new FileInfo(target).Length != file.Size) throw new IOException("文件大小不符。");
-                        using var stream = File.OpenRead(target);
-                        var hash = ValidHash(file.Sha512, 128)
-                            ? Convert.ToHexString(await SHA512.HashDataAsync(stream, ct))
-                            : Convert.ToHexString(await SHA1.HashDataAsync(stream, ct));
-                        var expected = ValidHash(file.Sha512, 128) ? file.Sha512 : file.Sha1;
-                        if (!hash.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw new IOException("文件校验失败。");
-                        last = null;
-                        break;
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex) { last = ex; if (File.Exists(target)) File.Delete(target); }
-                }
-                if (last is not null) throw new IOException("下载失败：" + file.Path, last);
-            }
-            using (var zip = ZipFile.OpenRead(archivePath))
-            {
-                // 客户端覆盖文件优先于通用覆盖文件。
-                foreach (var prefix in new[] { "overrides/", "client-overrides/" })
-                    foreach (var entry in zip.Entries.Where(e => e.FullName.StartsWith(prefix, StringComparison.Ordinal)))
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        if (entry.FullName.EndsWith('/')) continue;
-                        var target = SafePath(staging, entry.FullName[prefix.Length..]);
-                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                        using var src = entry.Open();
-                        using var dst = File.Create(target);
-                        await src.CopyToAsync(dst, ct);
-                    }
-            }
-            await AppState.Installer.InstallVanillaAsync(pack.Minecraft, progress, ct);
-            var parent = pack.Minecraft;
-            if (pack.Loader is LoaderKind.Fabric or LoaderKind.Quilt)
-                parent = await AppState.Loaders.InstallFabricLikeAsync(pack.Loader, pack.Minecraft, pack.LoaderVersion, progress, ct);
-            else if (pack.Loader is LoaderKind.Forge or LoaderKind.NeoForge)
-                parent = await AppState.Loaders.InstallForgeLikeAsync(pack.Loader, pack.Minecraft, pack.LoaderVersion, null, progress, ct);
-            // 复制加载器配置，保持对原版的直接继承，兼容已有的完整性检测。
-            var profile = pack.Loader == LoaderKind.Vanilla
-                ? new JsonObject { ["inheritsFrom"] = parent, ["type"] = "release" }
-                : JsonNode.Parse(await File.ReadAllTextAsync(Paths.VersionJson(parent), ct))!.AsObject();
-            profile["id"] = instanceName;
-            await File.WriteAllTextAsync(Path.Combine(staging, instanceName + ".json"), profile.ToJsonString(), ct);
-            ct.ThrowIfCancellationRequested();
-            Directory.Move(staging, dest);
-            return instanceName;
-        }
-        finally
-        {
-            try { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
-            catch (Exception ex) { Log.Warn("清理整合包临时目录失败：" + ex.Message); }
-            ImportGate.Release();
-        }
+        var preview = await PreviewAsync(archivePath, null, null, ct);
+        await CacheArchive(archivePath, preview.ArchiveHash, ct);
+        var selected = preview.Rows.Select(r => Choose(r, includeOptional, false)).ToArray();
+        var intent = Prepare(preview, instanceName, selected, null);
+        await ExecuteAsync(intent, progress, ct);
+        return intent.Name;
     }
 
     private static string? OverridePath(string path) => path.StartsWith("overrides/", StringComparison.Ordinal)
@@ -203,6 +125,7 @@ public static class ModpackService
 
     internal static string SafePath(string root, string relative)
     {
+        RootAccess.ValidateSegments(relative);
         var parts = relative.Replace('\\', '/').Split('/');
         foreach (var part in parts) ValidateSegment(part);
         var fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;

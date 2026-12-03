@@ -1,23 +1,27 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 
 namespace LinxLauncher.Services;
 
+internal enum LaunchStep { Account, Version, Java, Dependencies, Backup, CreateProcess, WaitForWindow }
+
 /// <summary>
 /// 一次启动过程的进度。和 <see cref="DownloadJob"/> 是同一套思路：
-/// 固定五步文案 + 当前细节 + 失败原因，界面（LaunchSteps）只负责画。
+/// 固定步骤文案 + 当前细节 + 失败原因，界面（LaunchSteps）只负责画。
 /// </summary>
 public sealed class LaunchJob : INotifyPropertyChanged
 {
-    /// <summary>固定五步，和下载进度窗口一样不随阶段来回变。</summary>
+    /// <summary>按 LaunchStep 顺序展示。后台 Prepare 上报的 1–3 分别对应版本、Java 和依赖。</summary>
     public static readonly string[] Captions =
     {
-        "检查账户",
-        "检查版本文件",
-        "定位 Java 运行时",
-        "启动游戏进程",
-        "游戏运行中"
+        "检查游戏角色",
+        "读取版本配置",
+        "准备 Java 运行时",
+        "校验游戏文件并按需下载",
+        "启动前备份检查",
+        "创建游戏进程",
+        "等待游戏窗口"
     };
 
     public LaunchJob(string versionId)
@@ -26,6 +30,10 @@ public sealed class LaunchJob : INotifyPropertyChanged
         StartedAt = DateTime.Now;
     }
 
+    public Guid SessionId { get; init; }
+    internal Action? CancelPreparation { get; set; }
+    internal void DisableCancellation() { CancelPreparation = null; OnPropertyChanged(nameof(CanCancel)); }
+    public bool CanCancel => CancelPreparation != null;
     public string VersionId { get; }
     public DateTime StartedAt { get; }
 
@@ -50,7 +58,7 @@ public sealed class LaunchJob : INotifyPropertyChanged
     private string _detail = "准备中…";
     public string Detail { get => _detail; set => Set(ref _detail, value); }
 
-    private string _statusText = "正在启动";
+    private string _statusText = "正在准备";
     public string StatusText { get => _statusText; set => Set(ref _statusText, value); }
 
     private double? _overrideFraction;
@@ -119,17 +127,17 @@ public sealed class LaunchJob : INotifyPropertyChanged
         }
     }
 
-    /// <summary>启动过程上报一个阶段。</summary>
+    /// <summary>后台上报可能晚于会话切换阶段，只更新当前阶段的细节。</summary>
     public void Apply(LaunchProgress p)
     {
-        Step = p.Step;
-        if (!string.IsNullOrWhiteSpace(p.Detail)) Detail = p.Detail;
+        if (IsRunning && p.Step == Step && !string.IsNullOrWhiteSpace(p.Detail)) Detail = p.Detail;
     }
 
     /// <summary>进程起来了，但游戏窗口还没出现 —— 这期间窗口要一直留着给用户看。</summary>
     public void WaitingForWindow()
     {
-        Step = Captions.Length - 1;
+        Step = (int)LaunchStep.WaitForWindow;
+        ClearOverrideFraction();
         StatusText = "等待游戏启动";
         Detail = "游戏进程已启动，正在等待游戏窗口出现…";
     }
@@ -142,7 +150,7 @@ public sealed class LaunchJob : INotifyPropertyChanged
         LogFile = logFile;
         Step = Captions.Length - 1;
         StatusText = "已启动";
-        Detail = "游戏进程已运行，启动器已最小化到托盘。";
+        Detail = "已检测到游戏窗口。";
         IsRunning = false;
     }
 
@@ -152,7 +160,7 @@ public sealed class LaunchJob : INotifyPropertyChanged
         Error = error;
         StatusText = "启动失败";
         Detail = error;
-        IsRunning = false;
         IsFailed = true;
+        IsRunning = false;
     }
 }

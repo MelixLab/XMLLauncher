@@ -1,9 +1,11 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using LinxLauncher.Models;
 
 namespace LinxLauncher.Services;
 
@@ -15,193 +17,183 @@ public sealed class JavaInfo
     public string Version { get; set; } = "";
     public string Arch { get; set; } = "";
     public bool Is64 { get; set; }
-
-    public string Label => $"Java {Major} · {Arch} · {Short(Home)}";
-
-    private static string Short(string p)
-    {
-        try
-        {
-            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            if (p.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) return "…" + p[pf.Length..];
-        }
-        catch { }
-        return p;
-    }
-
+    public string Label => $"Java {Major} · {Arch} · {Home}";
     public override string ToString() => Label;
 }
 
+public sealed record JavaRequirement(int Major, string Architecture, string Source);
+public sealed record JavaSelection(JavaInfo? Runtime, string Message);
+
 public static class JavaService
 {
+    private static readonly object Gate = new();
     private static List<JavaInfo>? _cache;
+    internal static string Architecture => RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+
+    public static JavaRequirement Requirement(VersionDetail merged, string? loader = null)
+    {
+        var major = merged.JavaVersion?.MajorVersion ?? 0;
+        var source = string.IsNullOrWhiteSpace(loader) ? merged.Id : $"{merged.Id} · {loader}";
+        return new(Math.Max(major, 0), Architecture, source);
+    }
+
+    public static JavaSelection Select(JavaRequirement requirement, string? preferredHome = null)
+    {
+        if (requirement.Major <= 0) return new(null, $"{requirement.Source} 未声明可确认的 Java 要求。");
+        var need = $"Java {requirement.Major} {requirement.Architecture}";
+        if (!string.IsNullOrWhiteSpace(preferredHome))
+        {
+            var java = Probe(preferredHome);
+            if (java == null) return new(null, $"需要 {need}。无法运行所选 Java：{preferredHome}");
+            return Matches(java, requirement) ? new(java, java.Label) : new(null, $"需要 {need}，所选为 {java.Label}。");
+        }
+        foreach (var candidate in Detect().Where(j => Matches(j, requirement)))
+        {
+            var live = Probe(candidate.Home);
+            if (live != null && Matches(live, requirement)) return new(live, live.Label);
+        }
+        return new(null, $"需要 {need}，尚未找到可运行的匹配项。");
+    }
+
+    private static bool Matches(JavaInfo java, JavaRequirement requirement) => java.Major == requirement.Major &&
+        string.Equals(java.Arch, requirement.Architecture, StringComparison.OrdinalIgnoreCase);
+
+    public static JavaInfo? Pick(int requiredMajor, string? preferredHome = null) =>
+        Select(new(requiredMajor, Architecture, "游戏"), preferredHome).Runtime;
 
     public static List<JavaInfo> Detect(bool force = false)
     {
-        if (_cache is not null && !force) return _cache;
-
-        var found = new Dictionary<string, JavaInfo>(StringComparer.OrdinalIgnoreCase);
-
-        void Add(string? home)
+        lock (Gate)
         {
-            if (string.IsNullOrWhiteSpace(home)) return;
-            try
+            if (!force && _cache != null) return new(_cache);
+            var found = new Dictionary<string, JavaInfo>(StringComparer.OrdinalIgnoreCase);
+            void Add(string? directory)
             {
-                home = home.TrimEnd('"', '\\', '/');
-                var exe = Path.Combine(home, "bin", "javaw.exe");
-                var exeConsole = Path.Combine(home, "bin", "java.exe");
-                if (!File.Exists(exe) && !File.Exists(exeConsole)) return;
-
-                var key = Path.GetFullPath(home);
-                if (found.ContainsKey(key)) return;
-
-                var info = Probe(Path.GetFullPath(home), File.Exists(exe) ? exe : exeConsole);
-                if (info is not null) found[key] = info;
+                if (string.IsNullOrWhiteSpace(directory)) return;
+                var info = Inspect(directory);
+                if (info != null) found.TryAdd(info.Home, info);
             }
-            catch { }
-        }
-
-        // 1) 启动器自管理运行时
-        try
-        {
+            Add(Environment.GetEnvironmentVariable("JAVA_HOME"));
+            foreach (var entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+                if (Directory.Exists(entry.Trim('"')) && File.Exists(Path.Combine(entry.Trim('"'), "java.exe")))
+                    Add(Path.GetDirectoryName(entry.Trim('"', '\\')));
             if (Directory.Exists(Paths.RuntimeDir))
-                foreach (var d in Directory.GetDirectories(Paths.RuntimeDir))
-                    Add(d);
+            {
+                foreach (var directory in Directories(Paths.RuntimeDir))
+                {
+                    if (Path.GetFileName(directory).StartsWith('.')) continue;
+                    var receipt = Path.Combine(directory, "java-home.txt");
+                    if (File.Exists(receipt)) Add(ReadRegistered(directory));
+                    else foreach (var home in Homes(directory, 3)) Add(home);
+                }
+            }
+            var programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            foreach (var vendor in new[] { "Java", "Eclipse Adoptium", "Eclipse Foundation", "Amazon Corretto", "Microsoft", "Zulu", "BellSoft", "Semeru" })
+                foreach (var home in Directories(Path.Combine(programs, vendor))) Add(home);
+            foreach (var root in new[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Eclipse Adoptium"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Java"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ".minecraft", "runtime"), Path.Combine(Paths.GameDir, "runtime") })
+                foreach (var home in Homes(root, 3)) Add(home);
+            _cache = found.Values.OrderByDescending(j => j.Major).ThenBy(j => j.Home).ToList();
+            return new(_cache);
         }
-        catch { }
+    }
 
-        // 2) JAVA_HOME
-        Add(Environment.GetEnvironmentVariable("JAVA_HOME"));
-
-        // 3) PATH 里的 java
+    internal static string? ReadRegistered(string root)
+    {
         try
         {
-            foreach (var p in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
-            {
-                var exe = Path.Combine(p.Trim(), "javaw.exe");
-                if (File.Exists(exe))
-                    Add(Path.GetDirectoryName(p.Trim())!);
-            }
+            var rel = File.ReadAllText(Path.Combine(root, "java-home.txt")).Trim();
+            if (rel.Length == 0 || Path.IsPathRooted(rel)) return null;
+            var full = Path.GetFullPath(Path.Combine(root, rel));
+            return full.Equals(root, StringComparison.OrdinalIgnoreCase) || full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ? full : null;
         }
-        catch { }
-
-        // 4) 常见安装目录
-        var roots = new[]
-        {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Java"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Eclipse Adoptium"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Eclipse Foundation"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Amazon Corretto"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Zulu"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BellSoft"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Semeru"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Java"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Eclipse Adoptium"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ".minecraft", "runtime"),
-            Path.Combine(Paths.GameDir, "runtime"),
-        };
-
-        foreach (var root in roots)
-        {
-            try
-            {
-                if (!Directory.Exists(root)) continue;
-                foreach (var d in Directory.GetDirectories(root))
-                {
-                    Add(d);
-                    // 运行时目录常见两层：runtime/java-runtime-gamma/windows-x64/java-runtime-gamma
-                    foreach (var nested in SafeDirs(d))
-                    {
-                        Add(nested);
-                        foreach (var deep in SafeDirs(nested)) Add(deep);
-                    }
-                }
-            }
-            catch { }
-        }
-
-        _cache = found.Values.OrderByDescending(j => j.Major).ThenBy(j => j.Home).ToList();
-        return _cache;
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
-    private static IEnumerable<string> SafeDirs(string path)
+    private static string[] Directories(string dir)
     {
-        try { return Directory.Exists(path) ? Directory.GetDirectories(path) : Array.Empty<string>(); }
-        catch { return Array.Empty<string>(); }
+        try { return Directory.GetDirectories(dir, "*", new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true }); }
+        catch (IOException) { return []; }
+        catch (UnauthorizedAccessException) { return []; }
     }
 
-    private static JavaInfo? Probe(string home, string exe)
+    internal static IEnumerable<string> Homes(string root, int depth)
     {
-        string version = "";
-        string arch = "";
-
-        var release = Path.Combine(home, "release");
-        if (File.Exists(release))
-        {
-            try
-            {
-                foreach (var line in File.ReadAllLines(release))
-                {
-                    if (line.StartsWith("JAVA_VERSION=", StringComparison.Ordinal))
-                        version = line["JAVA_VERSION=".Length..].Trim('"', ' ');
-                    else if (line.StartsWith("OS_ARCH=", StringComparison.Ordinal))
-                        arch = line["OS_ARCH=".Length..].Trim('"', ' ');
-                }
-            }
-            catch { }
-        }
-
-        if (string.IsNullOrEmpty(version)) return null; // 不跑进程，探测不到就跳过
-
-        var major = ParseMajor(version);
-        if (major <= 0) return null;
-
-        return new JavaInfo
-        {
-            Home = home,
-            Exe = exe,
-            Major = major,
-            Version = version,
-            Arch = arch.Length > 0 ? arch : (Environment.Is64BitOperatingSystem ? "x64" : "x86"),
-            Is64 = !arch.Contains("86", StringComparison.Ordinal) || arch.Contains("64", StringComparison.Ordinal)
-        };
+        if (File.Exists(Path.Combine(root, "bin", "java.exe"))) { yield return root; yield break; }
+        if (depth == 0) yield break;
+        foreach (var sub in Directories(root))
+            foreach (var item in Homes(sub, depth - 1)) yield return item;
     }
 
-    private static int ParseMajor(string v)
+    private static JavaInfo? Inspect(string home)
     {
-        if (v.StartsWith("1."))
+        try
         {
-            var rest = v[2..];
-            var dot = rest.IndexOf('.');
-            return int.TryParse(dot > 0 ? rest[..dot] : rest, out var m8) ? m8 : 0;
+            home = Path.TrimEndingDirectorySeparator(Path.GetFullPath(home.Trim().Trim('"')));
+            var console = Path.Combine(home, "bin", "java.exe");
+            var windows = Path.Combine(home, "bin", "javaw.exe");
+            var arch = Machine(console);
+            if (arch == null || (File.Exists(windows) && Machine(windows) != arch)) return null;
+            var version = File.ReadLines(Path.Combine(home, "release")).FirstOrDefault(l => l.StartsWith("JAVA_VERSION=", StringComparison.Ordinal))?[13..].Trim('"', ' ');
+            return MakeInfo(home, version, arch);
         }
-        var m = Regex.Match(v, @"^(\d+)");
-        return m.Success ? int.Parse(m.Groups[1].Value) : 0;
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
     }
 
-    /// <summary>为所需主版本挑一个：优先精确匹配，其次更高版本（向下兼容）</summary>
-    public static JavaInfo? Pick(int requiredMajor, string? preferredHome = null)
+    private static JavaInfo? MakeInfo(string home, string? version, string arch)
     {
-        var all = Detect();
-        if (all.Count == 0) return null;
+        var match = Regex.Match(version ?? "", @"^(?:1\.)?(\d+)");
+        if (!match.Success || !int.TryParse(match.Groups[1].Value, out var major) || major <= 0) return null;
+        var windows = Path.Combine(home, "bin", "javaw.exe");
+        return new() { Home = home, Exe = File.Exists(windows) ? windows : Path.Combine(home, "bin", "java.exe"),
+            Version = version!, Major = major, Arch = arch, Is64 = arch is "x64" or "arm64" };
+    }
 
-        if (!string.IsNullOrWhiteSpace(preferredHome))
+    private static string? Machine(string exe)
+    {
+        using var f = File.OpenRead(exe);
+        using var r = new BinaryReader(f);
+        if (f.Length < 64 || r.ReadUInt16() != 0x5a4d) return null;
+        f.Position = 60;
+        var offset = r.ReadInt32();
+        if (offset < 64 || offset > f.Length - 6) return null;
+        f.Position = offset;
+        if (r.ReadUInt32() != 0x4550) return null;
+        return r.ReadUInt16() switch { 0x8664 => "x64", 0x014c => "x86", 0xaa64 => "arm64", _ => null };
+    }
+
+    public static JavaInfo? Probe(string? homeOrExecutable)
+    {
+        if (string.IsNullOrWhiteSpace(homeOrExecutable)) return null;
+        try
         {
-            var pref = all.FirstOrDefault(j => j.Home.Equals(preferredHome, StringComparison.OrdinalIgnoreCase));
-            if (pref is not null) return pref;
+            var input = Path.GetFullPath(homeOrExecutable.Trim().Trim('"'));
+            var bin = Directory.Exists(input) ? Path.Combine(input, "bin") : Path.GetDirectoryName(input)!;
+            if (!Directory.Exists(input) && !(Path.GetFileName(input).Equals("java.exe", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(input).Equals("javaw.exe", StringComparison.OrdinalIgnoreCase))) return null;
+            if (!Directory.Exists(input) && !File.Exists(input)) return null;
+            var console = Path.Combine(bin, "java.exe");
+            var arch = Machine(console);
+            if (arch == null) return null;
+            var start = new ProcessStartInfo(console) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true, WorkingDirectory = bin };
+            foreach (var key in new[] { "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS" }) start.Environment.Remove(key);
+            foreach (var arg in new[] { "-XX:-UsePerfData", "-XshowSettings:properties", "-version" }) start.ArgumentList.Add(arg);
+            using var process = Process.Start(start);
+            if (process == null) return null;
+            var stderr = process.StandardError.ReadToEndAsync();
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(5000)) { process.Kill(true); return null; }
+            if (process.ExitCode != 0) return null;
+            var lines = (stderr.GetAwaiter().GetResult() + "\n" + stdout.GetAwaiter().GetResult()).Split('\n');
+            string? Value(string key) => lines.Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith(key + " = ", StringComparison.Ordinal))?[(key.Length + 3)..];
+            var home = Value("java.home");
+            if (string.IsNullOrWhiteSpace(home) || !Path.IsPathFullyQualified(home)) return null;
+            var runtimeArch = Value("os.arch")?.ToLowerInvariant() switch { "amd64" or "x86_64" or "x64" => "x64", "x86" or "i386" => "x86", "aarch64" or "arm64" => "arm64", _ => "" };
+            if (runtimeArch != arch || Machine(Path.Combine(home, "bin", "java.exe")) != arch) return null;
+            var result = MakeInfo(Path.TrimEndingDirectorySeparator(Path.GetFullPath(home)), Value("java.version"), arch);
+            return result != null && Machine(result.Exe) == arch ? result : null;
         }
-
-        if (requiredMajor <= 0) return all.FirstOrDefault(j => j.Major >= 17) ?? all[0];
-
-        var exact = all.FirstOrDefault(j => j.Major == requiredMajor);
-        if (exact is not null) return exact;
-
-        var higher = all.Where(j => j.Major > requiredMajor).OrderBy(j => j.Major).FirstOrDefault();
-        if (higher is not null) return higher;
-
-        // 达不到要求的版本就返回 null：宁可让上层明确提示"需要 Java N"，
-        // 也不要拿低版本硬启动，最后死在 UnsupportedClassVersionError 上。
-        return null;
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
     }
 }

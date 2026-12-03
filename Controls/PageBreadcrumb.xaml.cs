@@ -2,6 +2,7 @@ using LinxLauncher.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 
 namespace LinxLauncher.Controls;
 
@@ -21,7 +22,12 @@ public sealed partial class PageBreadcrumb : UserControl
     {
         InitializeComponent();
         Breadcrumbs.ItemsSource = _path.Items;
-        Loaded += (_, _) => DispatcherQueue.TryEnqueue(() => FontService.Apply(this));
+        Loaded += (_, _) =>
+        {
+            MainWindow.Instance?.BreadcrumbChanged(this);
+            DispatcherQueue.TryEnqueue(() => FontService.Apply(this));
+        };
+        Unloaded += (_, _) => MainWindow.Instance?.BreadcrumbChanged(this);
     }
 
     public string ParentTitle
@@ -60,12 +66,26 @@ public sealed partial class PageBreadcrumb : UserControl
         UiList.Clear(_path);
         if (!string.IsNullOrWhiteSpace(ParentTitle)) UiList.Add(_path, ParentTitle);
         if (!string.IsNullOrWhiteSpace(CurrentTitle)) UiList.Add(_path, CurrentTitle);
+        if (IsLoaded) MainWindow.Instance?.BreadcrumbChanged(this);
     }
 
     private void Breadcrumbs_ItemClicked(BreadcrumbBar sender, BreadcrumbBarItemClickedEventArgs args)
     {
-        if (args.Index == 0 && _path.Items.Count > 1)
-            ParentClicked?.Invoke(this, new RoutedEventArgs());
+        if (args.Index == 0) ReturnToParent();
+    }
+
+    internal bool CanReturn => IsLoaded && _path.Items.Count > 1 && ParentClicked is not null;
+
+    internal void ReturnToParent()
+    {
+        if (CanReturn) ParentClicked?.Invoke(this, new RoutedEventArgs());
+    }
+
+    internal Page? TryGetOwner()
+    {
+        for (DependencyObject? node = this; node is not null; node = VisualTreeHelper.GetParent(node))
+            if (node is Page page) return page;
+        return null;
     }
 
     public void FocusParent()

@@ -41,7 +41,7 @@
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
                                         <TextBlock x:Name="DirectoryStatus" Style="{StaticResource CaptionTextStyle}" VerticalAlignment="Center"/>
-                                        <Button Grid.Column="1" Content="更改目录" Click="Browse_Click" AutomationProperties.Name="更改游戏目录"/>
+                                        <Button Grid.Column="1" x:Name="BrowseGameDir" Content="使用已有目录" Click="Browse_Click" AutomationProperties.Name="切换到已有游戏目录"/>
                                     </Grid>
                                 </Grid>
                             </Grid>
@@ -174,18 +174,57 @@
                     </StackPanel>
                 </StackPanel>
 
+                <StackPanel Spacing="8">
+                    <TextBlock Text="启动与备份" Style="{StaticResource SettingsGroupHeadingStyle}"/>
+                    <RadioButtons x:Name="LaunchPolicy" Header="Minecraft 启动后" SelectionChanged="PolicyChanged">
+                        <RadioButton Content="启动器在后台等待，游戏结束后返回"/>
+                        <RadioButton Content="退出启动器，在独立窗口游玩"/>
+                        <RadioButton Content="在启动器窗口内游玩"/>
+                    </RadioButtons>
+                    <CheckBox x:Name="BeforeBackup" Content="启动游戏前备份世界" Click="BackupChanged"/>
+                    <CheckBox x:Name="AfterBackup" Content="游戏正常退出后备份世界" Click="BackupChanged"/>
+                    <NumberBox x:Name="BackupCount" Header="每个世界保留的自动备份数" Minimum="1" Maximum="2147483647" SpinButtonPlacementMode="Compact" ValueChanged="BackupCount_Changed" HorizontalAlignment="Left"/>
+                </StackPanel>
+
                 <StackPanel>
                     <TextBlock Text="迁移与导入" Style="{StaticResource SettingsGroupHeadingStyle}"/>
                     <controls:SettingsExpander AutomationProperties.Name="从其他启动器导入">
                         <controls:SettingsExpander.Header>
-                            <controls:SettingsRow IconGlyph="&#xE8B5;" Title="从其他启动器导入" Description="识别 PCL2、HMCL 或官方启动器目录，复制版本、存档与模组。"/>
+                            <controls:SettingsRow IconGlyph="&#xE8B5;" Title="从其他游戏目录导入"/>
                         </controls:SettingsExpander.Header>
                         <StackPanel Spacing="12">
-                            <TextBlock Text="只复制文件，不覆盖已有内容。" Style="{StaticResource CaptionTextStyle}"/>
-                            <StackPanel x:Name="ImportHost" Spacing="8"/>
+                            <StackPanel x:Name="ImportSources" Spacing="8">
+                                <StackPanel x:Name="ImportHost" Spacing="8"/>
+                                <controls:AdaptiveWrapPanel Spacing="8">
+                                    <Button Content="迁移 PCL、HMCL 或 XML 模板" Click="MigrateInstance_Click"/>
+                                    <Button Content="搬迁已装实例" Click="MoveInstalled_Click"/>
+                                    <Button Content="恢复迁移作业" Click="RecoverMigration_Click"/>
+                                    <Button Content="检测常见位置" Click="RefreshImport_Click"/>
+                                    <Button Content="选择来源目录" Click="ChooseImportDir_Click"/>
+                                </controls:AdaptiveWrapPanel>
+                            </StackPanel>
+                            <StackPanel x:Name="ImportPreview" Visibility="Collapsed" Spacing="8">
+                                <TextBlock x:Name="ImportLocations" IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
+                                <StackPanel x:Name="ImportGroups" Spacing="4"/>
+                                <TextBlock x:Name="ImportTotals" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                                <Expander Header="文件清单" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                    <StackPanel Spacing="8">
+                                        <CheckBox x:Name="ShowExcluded" Content="查看排除的文件或目录" Click="ImportListMode_Click"/>
+                                        <TextBlock x:Name="ImportFileList" IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
+                                        <controls:AdaptiveWrapPanel Spacing="8">
+                                            <Button x:Name="ImportPrevious" Content="上一页" Click="ImportPrevious_Click"/>
+                                            <TextBlock x:Name="ImportPageNumber" VerticalAlignment="Center"/>
+                                            <Button x:Name="ImportNext" Content="下一页" Click="ImportNext_Click"/>
+                                        </controls:AdaptiveWrapPanel>
+                                    </StackPanel>
+                                </Expander>
+                                <Button x:Name="CommitImport" Content="复制所选文件" Click="CommitImport_Click" Style="{StaticResource AccentButtonStyle}"/>
+                            </StackPanel>
+                            <TextBlock x:Name="ImportStatus" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite"/>
                             <controls:AdaptiveWrapPanel Spacing="8">
-                                <Button Content="重新检测" Click="RefreshImport_Click"/>
-                                <Button Content="选择其他文件夹" Click="ChooseImportDir_Click"/>
+                                <Button x:Name="CancelImport" Content="取消" Click="CancelImport_Click" Visibility="Collapsed"/>
+                                <Button x:Name="RepeatPreview" Content="重新预览" Click="RepeatPreview_Click" Visibility="Collapsed"/>
+                                <Button x:Name="OpenImportTarget" Content="打开目标目录" Click="OpenImportTarget_Click" Visibility="Collapsed"/>
                             </controls:AdaptiveWrapPanel>
                         </StackPanel>
                     </controls:SettingsExpander>

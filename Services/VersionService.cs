@@ -14,7 +14,9 @@ public sealed class ResolvedVersion
     public VersionDetail Detail { get; set; } = new();
     /// <summary>最底层的原版版本号（决定 client.jar 用哪个）</summary>
     public string BaseId { get; set; } = "";
-    public string? ClientJar => File.Exists(Paths.VersionJar(BaseId)) ? Paths.VersionJar(BaseId) : null;
+    internal IReadOnlyList<VersionDetail>? LibraryLayers { get; init; }
+    internal string ClientJarPath { get; set; } = "";
+    public string? ClientJar => File.Exists(ClientJarPath) ? ClientJarPath : null;
     public bool IsLoader => !string.Equals(Detail.Id, BaseId, StringComparison.OrdinalIgnoreCase);
 }
 
@@ -44,7 +46,7 @@ public sealed class VersionService
                     return cached;
                 }
             }
-            catch { /* 缓存坏了就重新拉 */ }
+            catch (Exception ex) when (ex is IOException or JsonException) { /* 缓存坏了就重新拉 */ }
         }
 
         var text = await Http.GetStringAsync(Endpoints.ManifestUrl, ct);
@@ -60,9 +62,13 @@ public sealed class VersionService
     }
 
     // ============ 单版本 JSON ============
-    public async Task<VersionDetail> GetVersionJsonAsync(string id, CancellationToken ct)
+    public Task<VersionDetail> GetVersionJsonAsync(string id, CancellationToken ct) =>
+        GetVersionJsonAsync(RootAccess.Inspect(Paths.GameDir), id, ct);
+
+    private async Task<VersionDetail> GetVersionJsonAsync(RootRef library, string id, CancellationToken ct)
     {
-        var local = Paths.VersionJson(id);
+        RootAccess.Segment(id);
+        var local = RootAccess.Child(library, Path.Combine("versions", id, id + ".json"));
         if (File.Exists(local))
         {
             try
@@ -93,20 +99,59 @@ public sealed class VersionService
     }
 
     // ============ 继承链合并 ============
-    public async Task<ResolvedVersion> ResolveAsync(string id, CancellationToken ct)
+    public Task<ResolvedVersion> ResolveAsync(string id, CancellationToken ct) => ResolveAsync(RootAccess.Inspect(Paths.GameDir), id, ct);
+
+    public Task<ResolvedVersion> ResolveAsync(InstanceTarget target, CancellationToken ct)
+    {
+        InstanceCatalog.ValidateCurrent(target);
+        return ResolveAsync(target.LibraryRoot, target.VersionId, ct, target);
+    }
+
+    private async Task<ResolvedVersion> ResolveAsync(RootRef library, string id, CancellationToken ct, InstanceTarget? target = null)
     {
         var chain = new List<VersionDetail>();
-        var cur = await GetVersionJsonAsync(id, ct);
+        async Task<VersionDetail> ReadLayer(string layerId)
+        {
+            RootAccess.Segment(layerId);
+            string relative = $"versions/{layerId}/{layerId}.json";
+            string path = RootAccess.Child(library, relative);
+            try
+            {
+                string text;
+                if (File.Exists(path)) text = await File.ReadAllTextAsync(path, ct);
+                else
+                {
+                    text = await RuntimeSources.VanillaProfileAsync(layerId, ct);
+                    if (target != null)
+                    {
+                        using var lease = await RootAccess.AcquireAsync(Guid.NewGuid(), [target], [new(library, relative, RootScope.Tree, RootAccessMode.Write)], ct);
+                        if (File.Exists(path)) text = await File.ReadAllTextAsync(path, ct);
+                        else
+                        {
+                            using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text));
+                            await RuntimeSources.PublishAsync(library, relative, input, ct);
+                        }
+                    }
+                }
+                var layer = Json.Parse<VersionDetail>(text);
+                return !string.IsNullOrEmpty(layer?.Id) ? layer : throw new InvalidDataException("版本配置缺少 ID。");
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or JsonException or HttpRequestException or OperationCanceledException)
+            { throw new IOException($"无法读取 {layerId} 的版本配置。请联网重试，或恢复 {path}。{ex.Message}", ex); }
+        }
+        var cur = await ReadLayer(id);
         chain.Add(cur);
 
-        int guard = 0;
-        while (!string.IsNullOrEmpty(cur.InheritsFrom) && guard++ < 6)
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { id };
+        var baseId = id;
+        while (!string.IsNullOrEmpty(cur.InheritsFrom))
         {
-            cur = await GetVersionJsonAsync(cur.InheritsFrom!, ct);
+            baseId = cur.InheritsFrom;
+            if (visited.Count >= 128 || !visited.Add(baseId)) throw new InvalidDataException("版本继承链循环或过长。");
+            cur = await ReadLayer(baseId);
             chain.Add(cur);
         }
 
-        var baseId = chain.Count > 0 ? chain[^1].Id : id;
 
         string? mainClass = null, assets = null, mcArgs = null;
         AssetIndexInfo? assetIndex = null;
@@ -125,11 +170,18 @@ public sealed class VersionService
             mcArgs ??= d.MinecraftArguments;
             assetIndex ??= d.AssetIndex;
             javaVersion ??= d.JavaVersion;
-            downloads ??= d.Downloads;
+            if (d.Downloads != null)
+            {
+                downloads ??= new();
+                foreach (var (kind, download) in d.Downloads) downloads.TryAdd(kind, download);
+            }
 
-            if (d.Libraries is not null)
-                foreach (var l in d.Libraries)
-                    if (seenLib.Add(l.Name)) libs.Add(l);
+            if (d.Libraries != null)
+            {
+                // Keep conditional variants in one layer. Higher-priority layers still own their coordinates.
+                libs.AddRange(d.Libraries.Where(l => !seenLib.Contains(l.Name)));
+                seenLib.UnionWith(d.Libraries.Select(l => l.Name));
+            }
 
             if (d.Arguments?.Game is not null) gameArgs.AddRange(d.Arguments.Game);
             if (d.Arguments?.Jvm is not null) jvmArgs.AddRange(d.Arguments.Jvm);
@@ -150,31 +202,21 @@ public sealed class VersionService
             InheritsFrom = chain.Count > 1 ? chain[1].Id : null
         };
 
-        return new ResolvedVersion { Detail = merged, BaseId = baseId };
+        return new ResolvedVersion { Detail = merged, BaseId = baseId, LibraryLayers = chain,
+            ClientJarPath = RootAccess.Child(library, Path.Combine("versions", baseId, baseId + ".jar")) };
     }
 
     // ============ rules 过滤（Windows 平台） ============
-    public static bool IsAllowed(List<Rule>? rules)
+    public static bool IsAllowed(List<Rule>? rules) => IsAllowed(rules, JavaService.Architecture, []);
+
+    internal static bool IsAllowed(List<Rule>? rules, string arch, HashSet<string> features)
     {
-        if (rules is null || rules.Count == 0) return true;
-
+        if (rules is not { Count: > 0 }) return true;
         bool allowed = false;
-        foreach (var r in rules)
-        {
-            if (r.Os is not null)
-            {
-                var name = r.Os.Name;
-                if (!string.IsNullOrEmpty(name) && !name.Equals("windows", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (!string.IsNullOrEmpty(r.Os.Arch) && !r.Os.Arch.Equals("x86", StringComparison.OrdinalIgnoreCase)
-                    && Environment.Is64BitOperatingSystem)
-                    continue;
-            }
-
-            if (r.Features is { Count: > 0 }) continue; // 启动器不启用任何可选特性
-
-            allowed = r.Action.Equals("allow", StringComparison.OrdinalIgnoreCase);
-        }
+        foreach (var rule in rules)
+            if (LaunchService.PlatformMatches(rule.Os?.Name, rule.Os?.Arch, rule.Os?.Version, arch) &&
+                (rule.Features == null || rule.Features.All(f => features.Contains(f.Key) == f.Value)))
+                allowed = string.Equals(rule.Action, "allow", StringComparison.OrdinalIgnoreCase);
         return allowed;
     }
 
@@ -182,18 +224,22 @@ public sealed class VersionService
     public List<LocalVersion> ScanInstalled()
     {
         var list = new List<LocalVersion>();
+        var library = Paths.GameDir;
+        var versionsDirectory = Path.Combine(library, "versions");
         try
         {
-            if (!Directory.Exists(Paths.VersionsDir)) return list;
+            if (!InstanceCatalog.CanUseLibrary(library) || !Directory.Exists(versionsDirectory)) return list;
+            using var versionsPin = RootAccess.Pin(versionsDirectory);
 
-            foreach (var dir in Directory.GetDirectories(Paths.VersionsDir))
+            foreach (var dir in Directory.GetDirectories(versionsDirectory))
             {
+                if (RootAccess.Inspect(dir).Status != RootStatus.Available) continue;
                 var id = Path.GetFileName(dir);
                 var json = Path.Combine(dir, id + ".json");
                 if (!File.Exists(json)) continue;
 
                 VersionDetail? d = null;
-                try { d = Json.Parse<VersionDetail>(File.ReadAllText(json)); } catch { }
+                try { using var pin = RootAccess.Pin(json); d = Json.Parse<VersionDetail>(File.ReadAllText(json)); } catch { }
 
                 var jar = Path.Combine(dir, id + ".jar");
                 var hasJar = File.Exists(jar);
@@ -214,7 +260,7 @@ public sealed class VersionService
 
                 // 完整判定：有 jar，或继承版本本身完整
                 lv.IsComplete = hasJar
-                                || (!string.IsNullOrEmpty(lv.BaseVersion) && File.Exists(Paths.VersionJar(lv.BaseVersion!)));
+                                || (!string.IsNullOrEmpty(lv.BaseVersion) && IsLocalParent(library, lv.BaseVersion!));
 
                 list.Add(lv);
             }
@@ -222,9 +268,16 @@ public sealed class VersionService
         catch (Exception ex)
         {
             Log.Error("ScanInstalled", ex);
+            return new();
         }
+        try { return InstanceCatalog.Discover(library, list, SettingsService.Current).OrderByDescending(v => v.LastWrite).ToList(); }
+        catch (Exception ex) when (InstanceCatalog.IsStorageError(ex)) { Log.Error("DiscoverInstalled", ex); return new(); }
+    }
 
-        return list.OrderByDescending(v => v.LastWrite).ToList();
+    private static bool IsLocalParent(string library, string parent)
+    {
+        try { RootAccess.Segment(parent); return File.Exists(RootAccess.Child(RootAccess.Inspect(library), Path.Combine("versions", parent, parent + ".jar"))); }
+        catch (IOException) { return false; }
     }
 
     private static string DetectKind(string id, VersionDetail? d)

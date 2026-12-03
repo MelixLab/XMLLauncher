@@ -1,235 +1,239 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace LinxLauncher.Services;
 
-/// <summary>
-/// 从别的启动器（PCL2 / HMCL / 官方启动器）把东西搬过来。
-/// 它们用的都是同一个 .minecraft 布局：versions/ 存档 saves/ mods/ 资源 assets/。
-/// 这里只做「复制缺失的东西」，不动源目录。
-/// </summary>
-public static class ImportService
+public static partial class ImportService
 {
-    /// <summary>猜得到的常见位置（猜不到的让用户自己选）。</summary>
+    private static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
+    private static readonly Dictionary<string, ImportCategory> Personal = new(Names)
+    {
+        ["saves"] = ImportCategory.World, ["mods"] = ImportCategory.Mod, ["screenshots"] = ImportCategory.Screenshot,
+        ["config"] = ImportCategory.Config, ["defaultconfigs"] = ImportCategory.Config, ["options.txt"] = ImportCategory.Config,
+        ["optionsof.txt"] = ImportCategory.Config, ["optionsshaders.txt"] = ImportCategory.Config,
+        ["servers.dat"] = ImportCategory.Server, ["resourcepacks"] = ImportCategory.ResourcePack, ["shaderpacks"] = ImportCategory.ShaderPack,
+        ["skins"] = ImportCategory.Character, ["usercache.json"] = ImportCategory.Character, ["usernamecache.json"] = ImportCategory.Character
+    };
+
     public static List<string> DetectCandidates()
     {
-        var list = new List<string>();
-
-        void Add(string? path)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path)) return;
-                var full = Path.GetFullPath(path);
-                if (string.Equals(full.TrimEnd('\\'), Path.GetFullPath(Paths.GameDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
-                    return;
-                if (list.Exists(p => string.Equals(p, full, StringComparison.OrdinalIgnoreCase))) return;
-                list.Add(full);
-            }
-            catch { }
-        }
-
-        var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         var user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-
-        // 官方 / PCL2 / HMCL 的默认位置
-        Add(Path.Combine(roaming, ".minecraft"));
-        Add(Path.Combine(user, ".minecraft"));
-        Add(Path.Combine(local, ".minecraft"));
-
-        // PCL2 一些常见自定义目录
-        Add(Path.Combine(user, "Desktop", ".minecraft"));
-        Add(Path.Combine(user, "Documents", ".minecraft"));
-        Add(Path.Combine(user, "Downloads", ".minecraft"));
-
-        return list;
+        var dirs = new[] { Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), user,
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Path.Combine(user, "Desktop"),
+            Path.Combine(user, "Documents"), Path.Combine(user, "Downloads") };
+        return dirs.Select(p => Path.Combine(p, ".minecraft")).Distinct(Names)
+            .Where(p => !Names.Equals(Path.TrimEndingDirectorySeparator(Paths.GameDir), p) && Directory.Exists(p)).ToList();
     }
 
-    /// <summary>这个目录像不像一个 Minecraft 游戏目录。</summary>
-    public static bool LooksLikeGameDir(string dir)
+    public static bool LooksLikeGameDir(string dir) => Directory.Exists(Path.Combine(dir, "versions")) ||
+        Personal.Keys.Any(name => Path.Exists(Path.Combine(dir, name)));
+
+    internal static ImportPlan Preview(ImportLocation location, CancellationToken ct)
     {
-        try
+        ValidateRoots(location);
+        var files = new List<ImportFile>();
+        var excluded = new List<string>();
+        var destinations = new HashSet<string>(Names);
+        var target = location.Destination;
+        var source = location.Source;
+
+        IEnumerable<string> Children(string relativeDir)
         {
-            return Directory.Exists(Path.Combine(dir, "versions")) ||
-                   Directory.Exists(Path.Combine(dir, "saves")) ||
-                   File.Exists(Path.Combine(dir, "options.txt"));
-        }
-        catch { return false; }
-    }
-
-    public sealed class ImportResult
-    {
-        public int Versions { get; set; }
-        public int Saves { get; set; }
-        public int Mods { get; set; }
-        public List<string> Skipped { get; } = new();
-        public string Summary => $"导入 {Versions} 个版本、{Saves} 个存档、{Mods} 个模组";
-    }
-
-    /// <summary>
-    /// 把 source 里的版本 / 存档 / 模组复制到当前游戏目录。
-    /// 版本目录整个搬（json + jar + natives 都在里面），同名跳过不覆盖。
-    /// </summary>
-    public static async Task<ImportResult> ImportAsync(
-        string sourceDir, IProgress<string>? progress, CancellationToken ct,
-        bool importVersions = true, bool importSaves = true, bool importMods = true)
-    {
-        var result = new ImportResult();
-        if (!Directory.Exists(sourceDir)) throw new IOException("目录不存在：" + sourceDir);
-
-        Paths.EnsureCore();
-
-        if (importVersions)
-        {
-            var src = Path.Combine(sourceDir, "versions");
-            if (Directory.Exists(src))
+            string path = relativeDir.Length == 0 ? source.FullPath : RootAccess.Child(source, relativeDir);
+            using var parent = ImportDirectoryGuard.Pin(path);
+            foreach (var item in Directory.EnumerateFileSystemEntries(path))
             {
-                foreach (var dir in Directory.GetDirectories(src))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var name = Path.GetFileName(dir);
-                    var dest = Paths.VersionDir(name);
+                ct.ThrowIfCancellationRequested();
+                yield return Path.Combine(relativeDir, Path.GetFileName(item));
+            }
+        }
 
-                    if (Directory.Exists(dest) && File.Exists(Path.Combine(dest, name + ".json")))
+        void Add(ImportGroup group, string relative, string unit, string? conflict = null)
+        {
+            string path = RootAccess.Child(source, relative);
+            var info = new FileInfo(path);
+            CheckPath(path);
+            if (!destinations.Add(relative)) throw new IOException("多个来源对应同一目标：" + relative);
+            conflict ??= FindConflict(target, relative);
+            bool directory = Attributes(path).HasFlag(FileAttributes.Directory);
+            files.Add(new(group, relative, unit, directory ? 0 : info.Length,
+                directory ? 0 : info.LastWriteTimeUtc.Ticks, conflict, directory));
+        }
+
+        // Never follow an entry from a recursive enumeration. Each directory is checked before descending.
+        IEnumerable<string> TreeFiles(string relative, ImportCategory category)
+        {
+            var pending = new Stack<string>();
+            pending.Push(relative);
+            while (pending.TryPop(out var dir))
+            {
+                bool empty = true;
+                foreach (var child in Children(dir))
+                {
+                    empty = false;
+                    var name = Path.GetFileName(child);
+                    if (category != ImportCategory.World && (IsPrivate(name) || (Personal.TryGetValue(name, out var nested) && nested != category)))
                     {
-                        result.Skipped.Add(name);
+                        excluded.Add(child);
                         continue;
                     }
-
-                    progress?.Report($"复制版本 {name}…");
-                    await CopyDirectoryAsync(dir, dest, ct);
-                    result.Versions++;
+                    string path = RootAccess.Child(source, child);
+                    if ((Attributes(path) & FileAttributes.Directory) != 0) pending.Push(child);
+                    else yield return child;
                 }
+                if (empty && category == ImportCategory.World) yield return dir;
             }
-
-            // 资源目录里缺的对象很多，按 hash 补齐比整体复制划算
-            var srcAssets = Path.Combine(sourceDir, "assets", "objects");
-            var destAssets = Paths.AssetsObjects;
-            if (Directory.Exists(srcAssets))
-            {
-                progress?.Report("补齐资源文件…");
-                await CopyDirectoryAsync(srcAssets, destAssets, ct, skipExisting: true);
-            }
-
-            var srcIndexes = Path.Combine(sourceDir, "assets", "indexes");
-            if (Directory.Exists(srcIndexes))
-                await CopyDirectoryAsync(srcIndexes, Paths.AssetsIndexes, ct, skipExisting: true);
         }
 
-        if (importSaves)
+        void ReadPersonal(string relative, ImportGroup group)
         {
-            // 1) 全局存档
-            var src = Path.Combine(sourceDir, "saves");
-            if (Directory.Exists(src))
+            var path = RootAccess.Child(source, relative);
+            if ((Attributes(path) & FileAttributes.Directory) == 0)
             {
-                foreach (var dir in Directory.GetDirectories(src))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var name = Path.GetFileName(dir);
-                    if (Directory.Exists(Path.Combine(Paths.GameDir, "saves", name)))
-                    {
-                        result.Skipped.Add("存档 " + name);
-                        continue;
-                    }
-
-                    progress?.Report($"复制存档 {name}…");
-                    await CopyDirectoryAsync(dir, Path.Combine(Paths.GameDir, "saves", name), ct);
-                    result.Saves++;
-                }
+                if (Path.HasExtension(relative)) Add(group, relative, relative);
+                else excluded.Add(relative);
+                return;
             }
-
-            // 2) 版本隔离目录里的存档（PCL2 / HMCL 开了隔离时存档在 versions/<id>/saves）
-            //    这些以前完全没导入，云存档页自然也看不到。
-            var srcVersions = Path.Combine(sourceDir, "versions");
-            if (Directory.Exists(srcVersions))
+            if (Path.HasExtension(Path.GetFileName(relative))) { excluded.Add(relative); return; }
+            foreach (var item in Children(relative))
             {
-                foreach (var verDir in Directory.GetDirectories(srcVersions))
+                var name = Path.GetFileName(item);
+                if (group.Category != ImportCategory.World && (IsPrivate(name) || (Personal.TryGetValue(name, out var nested) && nested != group.Category)))
                 {
-                    ct.ThrowIfCancellationRequested();
-
-                    var verSaves = Path.Combine(verDir, "saves");
-                    if (!Directory.Exists(verSaves)) continue;
-
-                    var verId = Path.GetFileName(verDir);
-                    var targetRoot = Path.Combine(Paths.VersionDir(verId), "saves");
-
-                    foreach (var dir in Directory.GetDirectories(verSaves))
-                    {
-                        var name = Path.GetFileName(dir);
-                        if (Directory.Exists(Path.Combine(targetRoot, name)))
-                        {
-                            result.Skipped.Add($"存档 {verId}/{name}");
-                            continue;
-                        }
-
-                        progress?.Report($"复制存档 {verId}/{name}…");
-                        await CopyDirectoryAsync(dir, Path.Combine(targetRoot, name), ct);
-                        result.Saves++;
-                    }
+                    excluded.Add(item);
+                    continue;
+                }
+                bool dir = (Attributes(RootAccess.Child(source, item)) & FileAttributes.Directory) != 0;
+                if (group.Category == ImportCategory.World && !dir) { excluded.Add(item); continue; }
+                // A world and a directory pack are indivisible in the presence of an existing destination.
+                bool wholeDirectory = dir && group.Category is ImportCategory.World or ImportCategory.ResourcePack or ImportCategory.ShaderPack;
+                var conflict = wholeDirectory ? FindConflict(target, item) : null;
+                foreach (var leaf in dir ? TreeFiles(item, group.Category) : [item])
+                {
+                    var extension = Path.GetExtension(leaf);
+                    if (group.Category is ImportCategory.Screenshot or ImportCategory.Character &&
+                        !new[] { ".png", ".jpg", ".jpeg", ".webp" }.Contains(extension, Names)) { excluded.Add(leaf); continue; }
+                    Add(group, leaf, wholeDirectory ? item : leaf, conflict);
                 }
             }
         }
 
-        if (importMods)
+        void ReadVersion(string scope)
         {
-            var src = Path.Combine(sourceDir, "mods");
-            if (Directory.Exists(src))
+            var id = Path.GetFileName(scope);
+            var definition = Path.Combine(scope, id + ".json");
+            var jar = Path.Combine(scope, id + ".jar");
+            bool hasDefinition = !IsPrivate(id + ".json") && File.Exists(RootAccess.Child(source, definition));
+            var conflict = FindConflict(target, definition) ?? FindConflict(target, jar);
+            foreach (var relative in Children(scope))
             {
-                Directory.CreateDirectory(Paths.ModsDir);
-                foreach (var file in Directory.GetFiles(src))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var name = Path.GetFileName(file);
-                    var dest = Path.Combine(Paths.ModsDir, name);
-                    if (File.Exists(dest)) continue;
-                    try
-                    {
-                        File.Copy(file, dest, false);
-                        result.Mods++;
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warn($"复制模组失败 {name}: {ex.Message}");
-                    }
-                }
+                var name = Path.GetFileName(relative);
+                if (IsPrivate(name)) excluded.Add(relative);
+                else if (Personal.TryGetValue(name, out var category)) ReadPersonal(relative, new(scope, category));
+                else if (hasDefinition && (Names.Equals(relative, definition) || Names.Equals(relative, jar)))
+                    Add(new(scope, ImportCategory.Version), relative, definition, conflict);
+                else excluded.Add(relative);
             }
         }
 
-        AppState.RefreshInstalled();
-        Log.Info($"从 {sourceDir} 导入：{result.Summary}");
-        return result;
+        void ReadDependencies(string root)
+        {
+            var group = new ImportGroup("", ImportCategory.Dependencies);
+            foreach (var relative in TreeFiles(root, group.Category))
+            {
+                var segments = relative.Split(Path.DirectorySeparatorChar);
+                var name = segments[^1];
+                bool allowed = Names.Equals(segments[0], "libraries")
+                    ? segments.Length >= 5 && name.StartsWith(segments[^3] + "-" + segments[^2], StringComparison.OrdinalIgnoreCase) && name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)
+                    : segments.Length == 3 && Names.Equals(segments[1], "indexes") && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                        || segments.Length == 4 && Names.Equals(segments[1], "objects") && name.Length == 40 && name.All(Uri.IsHexDigit) && Names.Equals(segments[2], name[..2]);
+                if (allowed) Add(group, relative, relative);
+                else excluded.Add(relative);
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        foreach (var relative in Children(""))
+        {
+            if (Personal.TryGetValue(relative, out var category)) ReadPersonal(relative, new("", category));
+            else if (Names.Equals(relative, "versions"))
+            {
+                foreach (var scope in Children(relative))
+                {
+                    if ((Attributes(RootAccess.Child(source, scope)) & FileAttributes.Directory) != 0) ReadVersion(scope);
+                    else excluded.Add(scope);
+                }
+            }
+            else if (Names.Equals(relative, "libraries")) ReadDependencies(relative);
+            else if (Names.Equals(relative, "assets"))
+            {
+                foreach (var child in Children(relative))
+                {
+                    if (Path.GetFileName(child).ToLowerInvariant() is "indexes" or "objects") ReadDependencies(child);
+                    else excluded.Add(child);
+                }
+            }
+            else excluded.Add(relative);
+        }
+        return new(location, files.AsReadOnly(), excluded.AsReadOnly(), ImportDirectoryGuard.AvailableSpace(target.FullPath));
     }
 
-    private static async Task CopyDirectoryAsync(string source, string dest, CancellationToken ct, bool skipExisting = false)
+    internal static bool IsPrivate(string name)
     {
-        Directory.CreateDirectory(dest);
+        string lower = name.ToLowerInvariant();
+        return lower.StartsWith("launcher_", StringComparison.Ordinal) || lower.Contains("account", StringComparison.Ordinal) ||
+            lower.Contains("credential", StringComparison.Ordinal) || lower.Contains("token", StringComparison.Ordinal) ||
+            lower is "pcl" or ".hmcl" or "hmcl.json" or "hmclversion.cfg" or "modpack.cfg" or "authlib-injector" or "session.lock";
+    }
 
-        foreach (var file in Directory.GetFiles(source))
+    private static FileAttributes Attributes(string path)
+    {
+        var attributes = File.GetAttributes(path);
+        if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("路径包含重解析点：" + path);
+        return attributes;
+    }
+
+    private static void CheckPath(string path)
+    {
+        for (string? p = path; p != null; p = Path.GetDirectoryName(p)) Attributes(p);
+    }
+
+    private static string? FindConflict(RootRef root, string relative)
+    {
+        string path = RootAccess.Child(root, relative);
+        for (string? p = path; p != null && !Names.Equals(p, root.FullPath); p = Path.GetDirectoryName(p))
         {
-            ct.ThrowIfCancellationRequested();
-            var target = Path.Combine(dest, Path.GetFileName(file));
-            if (skipExisting && File.Exists(target)) continue;
-
             try
             {
-                using var src = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var dst = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None);
-                await src.CopyToAsync(dst, 65536, ct);
+                var attributes = Attributes(p);
+                CheckPath(p);
+                if (Names.Equals(p, path) || (attributes & FileAttributes.Directory) == 0) return p;
+                break;
             }
-            catch (Exception ex)
-            {
-                Log.Warn($"复制失败 {file}: {ex.Message}");
-            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
         }
+        return null;
+    }
 
-        foreach (var dir in Directory.GetDirectories(source))
+    private static void ValidateRoots(ImportLocation location)
+    {
+        using var source = ImportDirectoryGuard.Pin(location.Source.FullPath);
+        using var target = ImportDirectoryGuard.Pin(location.Destination.FullPath);
+        string from = source.PhysicalPath(), to = target.PhysicalPath();
+        if (location.Source.RootId == location.Destination.RootId || Names.Equals(from, to) ||
+            from.StartsWith(to + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+            to.StartsWith(from + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new IOException($"来源和目标目录重叠：{location.Source.FullPath} / {location.Destination.FullPath}");
+        foreach (var root in new[] { location.Source, location.Destination })
         {
-            ct.ThrowIfCancellationRequested();
-            await CopyDirectoryAsync(dir, Path.Combine(dest, Path.GetFileName(dir)), ct, skipExisting);
+            var actual = RootAccess.Inspect(root.FullPath);
+            if (actual.RootId != root.RootId || !Equals(actual.PhysicalKey, root.PhysicalKey))
+                throw new IOException("物理目录已变化，请重新预览：" + root.FullPath);
         }
     }
 }

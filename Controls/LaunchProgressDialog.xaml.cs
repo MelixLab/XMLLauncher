@@ -14,7 +14,18 @@ public sealed partial class LaunchProgressDialog : ContentDialog
         InitializeComponent();
 
         Title = "启动游戏";
-        PrimaryButtonText = "后台运行";
+        PrimaryButtonText = "后台等待";
+        SecondaryButtonText = "取消启动";
+        CloseButtonText = "查看本次输出";
+        IsSecondaryButtonEnabled = job.CanCancel;
+        SecondaryButtonClick += (_, _) => job.CancelPreparation?.Invoke();
+        CloseButtonClick += (_, _) => GameSession.ShowDetails(job.SessionId);
+        void Changed(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == nameof(job.CanCancel)) IsSecondaryButtonEnabled = job.CanCancel;
+        }
+        job.PropertyChanged += Changed;
+        Closed += (_, _) => job.PropertyChanged -= Changed;
         DefaultButton = ContentDialogButton.Primary;
 
         Steps.Job = job;

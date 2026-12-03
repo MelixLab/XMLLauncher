@@ -5,7 +5,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:LinxLauncher.Controls">
 
-    <ScrollViewer Style="{StaticResource PageScrollStyle}">
+    <ContentControl Style="{StaticResource PageScrollViewportStyle}">
         <Grid x:Name="PageContent" Style="{StaticResource PageContentStyle}" MaxWidth="1104">
             <StackPanel>
 
@@ -17,8 +17,8 @@
                         Text="内存整理、模组汉化、种子地图和 3D 投影预览。" />
                 </StackPanel>
 
-                <controls:AdaptiveWrapPanel x:Name="ToolCardsHost" Background="Transparent" Margin="0,28,0,0" ItemMinWidth="232" MaxColumns="3" Spacing="8" ContentPadding="6,4,6,4"
-                                            PointerExited="ToolCards_PointerExited">
+                <controls:AdaptiveWrapPanel x:Name="ToolCardsHost" Background="Transparent" Margin="0,28,0,0"
+                                           UseFixedCardSize="True" MaxColumns="3" Spacing="8" ContentPadding="6,4,6,4">
 
                     <!-- 内存整理 -->
                     <controls:FeatureCard
@@ -91,9 +91,11 @@
                                 Style="{StaticResource CardActionButtonStyle}" />
                         </controls:FeatureCard.Actions>
                     </controls:FeatureCard>
+                    <controls:FeatureCard Header="音符盒工作台" Status="暂未开放" IsEnabled="False"
+                                          IconTemplate="{StaticResource IconCardGame}" />
                 </controls:AdaptiveWrapPanel>
 
             </StackPanel>
         </Grid>
-    </ScrollViewer>
+    </ContentControl>
 </Page>

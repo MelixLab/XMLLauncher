@@ -1,0 +1,41 @@
+<Page x:Class="LinxLauncher.Views.ServersPage" NavigationCacheMode="Required" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:controls="using:LinxLauncher.Controls">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Margin="24,24,32,12" Spacing="10">
+            <TextBlock Text="游戏服务器" TextWrapping="Wrap" Style="{StaticResource PageTitleTextStyle}"/>
+            <controls:AdaptiveWrapPanel Spacing="8">
+                <TextBox x:Name="Label" Header="名称" Width="150" MaxLength="160"/>
+                <TextBox x:Name="Address" Header="服务器地址" Width="200" MaxLength="320"/>
+                <Button Content="收藏地址" Click="Save_Click" VerticalAlignment="Bottom"/>
+            </controls:AdaptiveWrapPanel>
+            <TextBlock x:Name="ReadIssue" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+        <ListView x:Name="List" Grid.Row="1" Padding="0" HorizontalContentAlignment="Stretch" SelectionMode="Single"
+                  SelectionChanged="Selected_Changed" AutomationProperties.Name="服务器列表"
+                  ScrollViewer.HorizontalScrollMode="Disabled" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListView.ItemContainerStyle>
+                <Style TargetType="ListViewItem">
+                    <Setter Property="Padding" Value="24,8,32,8"/>
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                </Style>
+            </ListView.ItemContainerStyle>
+        </ListView>
+        <TextBlock x:Name="EmptyState" Grid.Row="1" Margin="24,0"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
+                   IsHitTestVisible="False" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+        <StackPanel Grid.Row="2" Margin="24,8,32,16" Spacing="8">
+            <TextBlock x:Name="Status" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <controls:AdaptiveWrapPanel x:Name="Actions" Spacing="8" Visibility="Collapsed">
+                <Button x:Name="Join" Content="选择实例并进入" Click="Join_Click"/>
+                <Button x:Name="Query" Content="探测所选服务器" Click="Query_Click"/>
+                <Button x:Name="EditFavorite" Content="重命名收藏" Click="EditFavorite_Click"/>
+                <Button x:Name="Remove" Content="移除收藏" Click="Remove_Click"/>
+            </controls:AdaptiveWrapPanel>
+        </StackPanel>
+    </Grid>
+</Page>

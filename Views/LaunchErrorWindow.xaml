@@ -32,7 +32,7 @@
                 FontFamily="{StaticResource DisplayFontFamily}"
                 FontSize="24"
                 Foreground="{ThemeResource PrimaryTextBrush}"
-                Text="游戏异常退出" />
+                x:Name="HeadingText" />
             <TextBlock
                 x:Name="SummaryText"
                 MaxWidth="560"
@@ -57,9 +57,11 @@
                     FontFamily="{StaticResource TextFontFamily}"
                     FontSize="12.5"
                     Foreground="{ThemeResource SecondaryTextBrush}"
-                    Text="崩溃信息" />
+                    Text="原始错误" />
                 <TextBlock
                     x:Name="CrashText"
+                    MaxLines="3"
+                    TextTrimming="CharacterEllipsis"
                     FontFamily="{StaticResource TextFontFamily}"
                     FontSize="14"
                     Foreground="{ThemeResource PrimaryTextBrush}"
@@ -177,19 +179,7 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <Border services:CardAppearance.IsCard="True"
-                Padding="12,10"
-                Background="{ThemeResource BrandSoftBrush}"
-                CornerRadius="4">
-                <TextBlock
-                    FontFamily="{StaticResource TextFontFamily}"
-                    FontSize="13"
-                    Foreground="{ThemeResource PrimaryTextBrush}"
-                    LineHeight="19"
-                    TextWrapping="Wrap"
-                    Text="请不要截图这个界面 —— 截图看不清细节。请把上面那个日志文件发给信任的人，让他们帮你分析原因。" />
-            </Border>
-
+            <HyperlinkButton x:Name="InstanceButton" Content="打开原实例" Click="Instance_Click" Visibility="Collapsed" />
             <StackPanel
                 Grid.Row="1"
                 Margin="0,12,0,0"
@@ -205,9 +195,10 @@
                 <Button
                     x:Name="CopyButton"
                     Click="Copy_Click"
-                    Content="复制详情"
+                    Content="复制预览"
                     FontFamily="{StaticResource TextFontFamily}"
                     FontSize="13" />
+                <Button x:Name="ExportButton" Click="Export_Click" Content="导出本次日志" />
                 <Button
                     Click="Close_Click"
                     Content="关闭"

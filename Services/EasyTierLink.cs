@@ -3,6 +3,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Text.Json;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace LinxLauncher.Services;
 
@@ -164,103 +166,68 @@ public sealed class EasyTierLink : IDisposable
         return link;
     }
 
+    private SafeFileHandle? _job;
+    internal bool Running => _core is { HasExited: false };
+    internal bool OwnsForward() => _core is { HasExited: false } p && MultiplayerService.ListeningPorts(p, true).Contains(LocalPort);
+
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetInformationJobObject(SafeFileHandle job, int kind, IntPtr data, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool AssignProcessToJobObject(SafeFileHandle job, SafeProcessHandle process);
+
     async Task LaunchAsync(string roleArgs, string code, string secret, CancellationToken ct)
     {
-        if (!IsInstalled)
-            throw new IOException("联机组件还没准备好。");
-
-        // 注意：这里以前会 KillAll()，结果「开了房再点加入」会把房主进程杀掉。
-        // 现在端口都随机分配，各实例互不干扰，不需要清场。
+        ct.ThrowIfCancellationRequested();
+        if (!IsInstalled || !IsElevated) throw new IOException("请先准备联机组件，并以管理员身份运行启动器。");
         _rpcPort = PickFreePort();
-        var listen = PickFreePort();
-
-        var log = Path.Combine(Paths.AppData, "easytier.log");
-
-        // network-name 就是房间号，network-secret 就是房间密码 —— 两边对不上就握不上手
-        var args =
-            $"--network-name={code} --network-secret={secret}" +
-            $" --listeners {listen} --rpc-portal {_rpcPort} --private-mode true" +
-            $" --hostname={(_rpcPort % 2 == 0 ? "S" : "C")}-{Environment.MachineName.ToLowerInvariant()}" +
-            $" {roleArgs} -p {Node}";
-
-        // EasyTier 要创建 TUN 网卡，必须管理员权限；没有的话提权启动（会弹一次 UAC）
-        _core = Launch(Path.Combine(Root, "easytier-core.exe"), args, log);
-
-        await Task.Delay(1200, ct);
-
-        if (_core is null || _core.HasExited)
+        int listen = PickFreePort();
+        var info = new ProcessStartInfo(CoreExe) { WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string arg in new[] { "--network-name=" + code, "--network-secret=" + secret, "--listeners", listen.ToString(),
+            "--rpc-portal", _rpcPort.ToString(), "--private-mode", "true", "--hostname=XML-" + Guid.NewGuid().ToString("N") })
+            info.ArgumentList.Add(arg);
+        foreach (var arg in roleArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries)) info.ArgumentList.Add(arg);
+        info.ArgumentList.Add("-p"); info.ArgumentList.Add(Node);
+        try
         {
-            // 退出时没清干净的话，上一个实例还占着 10.114.114.x 这块虚拟地址，
-            // 新实例会直接退出 —— 表现就是「上次还好好的，这次启动联机失败」。
-            // 这里清一次再试，别把残留问题丢给用户。
-            Log.Warn("EasyTier 首次启动失败，清理残留实例后重试");
-            CleanupStale(0);
-            await Task.Delay(800, ct);
-
-            _core = Launch(Path.Combine(Root, "easytier-core.exe"), args, log);
-            await Task.Delay(1200, ct);
-
-            if (_core is null || _core.HasExited)
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE confines crash cleanup to this room's core.
+            _job = CreateJobObjectW(0, 0);
+            int size = IntPtr.Size == 8 ? 144 : 112;
+            var limits = new byte[size]; BitConverter.GetBytes(0x2000).CopyTo(limits, 16);
+            unsafe
             {
-                var tail = ReadTail(log, 6);
-                throw new IOException("联机组件启动失败。\n" + tail);
+                fixed (byte* data = limits)
+                    if (_job.IsInvalid || !SetInformationJobObject(_job, 9, (IntPtr)data, (uint)size))
+                        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             }
-
-            Log.Info("清理残留后 EasyTier 启动成功");
-        }
-    }
-
-    /// <summary>
-    /// 杀掉残留的 easytier-core（保留 keepPid 指定的那个）。
-    /// 虚拟网卡是全局资源，旧实例不死新的就起不来。
-    /// </summary>
-    static void CleanupStale(int keepPid)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo
+            var tail = new Queue<string>(6);
+            var redactor = new SessionRedactor(new(), secret);
+            bool starting = true;
+            void Capture(object sender, DataReceivedEventArgs e)
             {
-                FileName = "powershell.exe",
-                Arguments = "-NoProfile -Command \"Get-Process easytier-core -ErrorAction SilentlyContinue | "
-                            + $"Where-Object {{ $_.Id -ne {keepPid} }} | Stop-Process -Force\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-
-            using var p = Process.Start(psi);
-            p?.WaitForExit(4000);
+                if (string.IsNullOrWhiteSpace(e.Data)) return;
+                lock (tail)
+                {
+                    if (!starting) return;
+                    string line = redactor.Clean(e.Data);
+                    if (tail.Count == 6) tail.Dequeue();
+                    tail.Enqueue(line.Length <= 384 ? line : line[..384]);
+                }
+            }
+            _core = new Process { StartInfo = info };
+            _core.OutputDataReceived += Capture; _core.ErrorDataReceived += Capture;
+            if (!_core.Start()) throw new IOException("无法启动联机组件。");
+            if (!AssignProcessToJobObject(_job, _core.SafeHandle)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            _core.BeginOutputReadLine(); _core.BeginErrorReadLine();
+            await Task.Delay(1200, ct);
+            if (!Running)
+            {
+                await _core.WaitForExitAsync(ct);
+                lock (tail) throw new IOException($"本房间的联机组件已退出（{_core.ExitCode}）。\n" + string.Join("\n", tail));
+            }
+            lock (tail) { starting = false; tail.Clear(); }
+            _core.OutputDataReceived -= Capture; _core.ErrorDataReceived -= Capture;
         }
-        catch { }
-    }
-
-    static Process? Launch(string exe, string args, string logFile)
-    {
-        var cmd = $"cd /d \"{Root}\" && \"{Path.GetFileName(exe)}\" {args} > \"{logFile}\" 2>&1";
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = "cmd.exe",
-            Arguments = "/c " + cmd,
-            UseShellExecute = true,
-            WindowStyle = ProcessWindowStyle.Hidden,
-        };
-
-        if (!IsElevated)
-        {
-            psi.Verb = "runas";
-        }
-
-        try
-        {
-            return Process.Start(psi);
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            // 用户点了「否」
-            throw new OperationCanceledException("联机需要管理员权限（要创建虚拟网卡），你在 UAC 弹窗里点了取消。");
-        }
+        catch { Stop(); throw; }
     }
 
     // ---------- 状态 ----------
@@ -304,8 +271,10 @@ public sealed class EasyTierLink : IDisposable
             using var p = Process.Start(psi);
             if (p is null) return (0, -1);
 
+            using var stop = ct.Register(() => { try { p.Kill(); } catch (InvalidOperationException) { } });
+            var error = p.StandardError.ReadToEndAsync(ct);
             var json = await p.StandardOutput.ReadToEndAsync(ct);
-            var errText = await p.StandardError.ReadToEndAsync(ct);
+            var errText = await error;
             await p.WaitForExitAsync(ct);
 
             if (string.IsNullOrWhiteSpace(json))
@@ -316,7 +285,7 @@ public sealed class EasyTierLink : IDisposable
             }
 
             // 输出可能是数组，也可能被包成 {"peers":[...]}
-            var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json);
             var arr = doc.RootElement.ValueKind == JsonValueKind.Array
                 ? doc.RootElement
                 : doc.RootElement.TryGetProperty("peers", out var inner) ? inner : default;
@@ -356,66 +325,10 @@ public sealed class EasyTierLink : IDisposable
 
     public void Stop()
     {
-        try
-        {
-            // 只杀自己这个实例：同一台机器可能同时有别人的（或上一个）会话在跑
-            if (_core is { HasExited: false })
-            {
-                KillProcess(_core.Id);
-            }
-        }
-        catch { }
-
-        _core = null;
-    }
-
-    /// <summary>精确杀掉一个进程。EasyTier 是提权起的，所以这里也得提权执行。</summary>
-    public static void KillProcess(int pid)
-    {
-        if (pid <= 0) return;
-
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = $"/c taskkill /F /PID {pid} > nul 2>&1",
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
-                CreateNoWindow = true,
-            };
-
-            if (!IsElevated) psi.Verb = "runas";
-
-            using var p = Process.Start(psi);
-            p?.WaitForExit(5000);
-        }
-        catch { }
-    }
-
-    /// <summary>
-    /// 杀掉所有 easytier-core。进程是提权起的，普通权限杀不掉，
-    /// 所以这里也要提权执行——同一个 cmd 通常不会再弹 UAC。
-    /// </summary>
-    public static void KillAll()
-    {
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = "/c taskkill /F /IM easytier-core.exe > nul 2>&1",
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
-                CreateNoWindow = true,
-            };
-
-            if (!IsElevated) psi.Verb = "runas";
-
-            using var p = Process.Start(psi);
-            p?.WaitForExit(5000);
-        }
-        catch { }
+        var core = Interlocked.Exchange(ref _core, null);
+        try { if (core is { HasExited: false }) core.Kill(); }
+        catch (InvalidOperationException) { }
+        finally { Interlocked.Exchange(ref _job, null)?.Dispose(); core?.Dispose(); }
     }
 
     public void Dispose() => Stop();
@@ -493,17 +406,4 @@ public sealed class EasyTierLink : IDisposable
         return port;
     }
 
-    static string ReadTail(string path, int lines)
-    {
-        try
-        {
-            if (!File.Exists(path)) return "";
-            var all = File.ReadAllLines(path);
-            return string.Join("\n", all.TakeLast(lines));
-        }
-        catch
-        {
-            return "";
-        }
-    }
 }

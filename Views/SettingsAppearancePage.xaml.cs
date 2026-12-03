@@ -21,20 +21,30 @@ public sealed partial class SettingsAppearancePage : Page
         CardShapeBox.SelectedIndex = AppState.Settings.RoundedCards ? 0 : 1;
         GlobalCardShapeSwitch.IsOn = AppState.Settings.GlobalCardCornersEnabled;
         NewTitleBarSwitch.IsOn = AppState.Settings.UseNewTitleBar;
+        if (!Microsoft.UI.Windowing.AppWindowTitleBar.IsCustomizationSupported())
+        {
+            LayoutSettingRow.Description = "此系统使用标准标题栏和紧凑导航。";
+            NewTitleBarSwitch.IsEnabled = false;
+        }
         UpdateCardShapeEditors();
         TransparencySlider.Value = Math.Clamp(AppState.Settings.AcrylicTransparency, 0, 100);
         VividnessSlider.Value = Math.Clamp(AppState.Settings.AcrylicVividness, 0, 100);
         UpdateAcrylicLabels();
+        LoadLayoutEditors();
+        MotionSlider.IsEnabled = AppState.Settings.AnimationLevel > 0;
         _loading = false;
         ActualThemeChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateMaterialPreviews);
         Loaded += (_, _) =>
         {
+            LoadWallpaperEditors();
             ThemeService.AppearanceChanged += RefreshThemeMode;
             RefreshThemeMode();
             UpdateMaterialPreviews();
         };
         Unloaded += (_, _) =>
         {
+            ++_previewVersion;
+            if (MainWindow.Instance is { } window) _ = window.PreviewWallpaperAsync(AppState.Settings.Wallpaper ?? new());
             ThemeService.AppearanceChanged -= RefreshThemeMode;
             FlushPendingSave();
         };
@@ -96,6 +106,7 @@ public sealed partial class SettingsAppearancePage : Page
     private void UpdateCardShapeEditors()
     {
         bool global = GlobalCardShapeSwitch.IsOn;
+        RadiusPreset.IsEnabled = RadiusSlider.IsEnabled = global;
         InteractionCardShapeRow.IsEnabled = !global;
         InteractionCardShapeRow.Opacity = global ? 0.5 : 1;
     }

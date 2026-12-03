@@ -25,7 +25,7 @@ public static class SkinRenderer3D
     private readonly record struct Point3(double X, double Y, double Z);
     private readonly record struct Vertex(double X, double Y, double Z, double U, double V);
     private readonly record struct Face(int A, int B, int C, int D, int U, int V, int Width, int Height, bool FlipV = false);
-    private readonly record struct Fragment(double Depth, int TextureOffset, int Next);
+    internal readonly record struct Fragment(double Depth, int TextureOffset, int Next);
 
     private static readonly Part[] ClassicParts = CreateParts(false);
     private static readonly Part[] SlimParts = CreateParts(true);
@@ -115,9 +115,35 @@ public static class SkinRenderer3D
                     .CopyTo(pixels.AsSpan(((dy + y) * 64 + dx + x) * 4, 4));
     }
 
+    /// <summary>由单个可见预览独占，上一帧提交完成后才允许重用。</summary>
+    public sealed class RenderBuffer(int width, int height)
+    {
+        internal readonly byte[] Pixels = new byte[checked(width * height * 4)];
+        internal readonly float[] Depth = new float[checked(width * height)];
+        internal int[]? FragmentHeads;
+        internal List<Fragment>? Fragments;
+        public int Width { get; } = width;
+        public int Height { get; } = height;
+    }
+
     /// <summary>渲染一帧，返回可直接写入 WriteableBitmap 的预乘 BGRA 像素。</summary>
     public static byte[] Render(SkinImage skin, int w, int h, double yawDegrees,
-        double pitchDegrees = 0, double headYawDegrees = 0)
+        double pitchDegrees = 0, double headYawDegrees = 0, RenderBuffer? buffer = null)
+        => RenderModel(skin, w, h, yawDegrees, pitchDegrees, headYawDegrees, buffer, 0, 0, 0, false);
+
+    internal static byte[] RenderStanding(SkinImage skin, RenderBuffer buffer, double headYawDegrees,
+        double headPitchDegrees, double ageInTicks)
+    {
+        // AnimationUtils.bobModelPart：两个独立的肩部摆动周期，左右臂镜像。
+        double spread = .05 * (1 + Math.Cos(ageInTicks * .09));
+        double swing = .05 * Math.Sin(ageInTicks * .067);
+        return RenderModel(skin, buffer.Width, buffer.Height, 0, 0, headYawDegrees, buffer,
+            headPitchDegrees * Math.PI / 180, spread, swing, true);
+    }
+
+    private static byte[] RenderModel(SkinImage skin, int w, int h, double yawDegrees,
+        double pitchDegrees, double headYawDegrees, RenderBuffer? buffer,
+        double headPitch, double spread, double swing, bool standing)
     {
         skin = Prepare(skin);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(w);
@@ -125,15 +151,22 @@ public static class SkinRenderer3D
         if (!double.IsFinite(yawDegrees) || !double.IsFinite(pitchDegrees) || !double.IsFinite(headYawDegrees))
             throw new ArgumentOutOfRangeException(nameof(yawDegrees), "旋转角度必须是有限数值。");
 
-        var frame = new Frame(skin.Pixels, w, h);
-        double scale = Math.Min(h * 0.84 / 34, w * 0.86 / 18);
+        if (buffer is not null && (buffer.Width != w || buffer.Height != h))
+            throw new ArgumentException("预览缓冲区尺寸不匹配。", nameof(buffer));
+        var frame = new Frame(skin.Pixels, w, h, buffer);
+        double scale = standing ? Math.Min((h - 2) / 35.0, (w - 1) / 18.75) : Math.Min(h * 0.84 / 34, w * 0.86 / 18);
         double yaw = yawDegrees * Math.PI / 180;
         double pitch = pitchDegrees * Math.PI / 180;
         double headYaw = headYawDegrees * Math.PI / 180;
-        foreach (var part in skin.IsSlim ? SlimParts : ClassicParts)
+        var parts = skin.IsSlim ? SlimParts : ClassicParts;
+        for (int i = 0; i < parts.Length; i++)
         {
-            RenderBox(frame, part, false, yaw, pitch, headYaw, scale);
-            RenderBox(frame, part, true, yaw, pitch, headYaw, scale);
+            var part = parts[i];
+            // 模型的右臂在画面左侧。屏幕坐标 Y 向下，正 Z 轴旋转把手向左摆。
+            int arm = i == 2 ? 1 : i == 3 ? -1 : 0;
+            double localPitch = part.IsHead ? headPitch : arm * swing;
+            RenderBox(frame, part, false, yaw, pitch, headYaw, localPitch, arm * spread, scale);
+            RenderBox(frame, part, true, yaw, pitch, headYaw, localPitch, arm * spread, scale);
         }
         frame.CompositeTransparent();
         return frame.Pixels;
@@ -200,7 +233,8 @@ public static class SkinRenderer3D
             }
     }
 
-    private static void RenderBox(Frame frame, Part part, bool outer, double yaw, double pitch, double headYaw, double scale)
+    private static void RenderBox(Frame frame, Part part, bool outer, double yaw, double pitch,
+        double headYaw, double localPitch, double armRoll, double scale)
     {
         double inflation = outer ? (part.IsHead ? 0.5 : 0.25) : 0;
         double hw = part.Width / 2.0 + inflation;
@@ -209,14 +243,28 @@ public static class SkinRenderer3D
         double cosY = Math.Cos(yaw), sinY = Math.Sin(yaw);
         double cosP = Math.Cos(pitch), sinP = Math.Sin(pitch);
         double cosH = Math.Cos(headYaw), sinH = Math.Sin(headYaw);
+        double cosX = Math.Cos(localPitch), sinX = Math.Sin(localPitch);
+        double cosZ = Math.Cos(armRoll), sinZ = Math.Sin(armRoll);
         Span<Point3> points = stackalloc Point3[8];
         for (int index = 0; index < points.Length; index++)
         {
             double x = (index is 1 or 2 or 5 or 6 ? hw : -hw) + part.X;
-            double y = (index < 4 ? -hh : hh) + part.Y - 8;
+            double y = (index < 4 ? -hh : hh) + part.Y;
             double z = index is 2 or 3 or 6 or 7 ? hd : -hd;
             if (part.IsHead)
+            {
+                (y, z) = (y * cosX - z * sinX, y * sinX + z * cosX);
                 (x, z) = (x * cosH - z * sinH, x * sinH + z * cosH);
+            }
+            else if (armRoll != 0 || localPitch != 0)
+            {
+                double shoulderX = Math.CopySign(5, part.X);
+                x -= shoulderX;
+                y -= 2;
+                (y, z) = (y * cosX - z * sinX, y * sinX + z * cosX);
+                (x, y) = (x * cosZ - y * sinZ + shoulderX, x * sinZ + y * cosZ + 2);
+            }
+            y -= 8;
             double rx = x * cosY - z * sinY;
             double rz = x * sinY + z * cosY;
             points[index] = new Point3(frame.Width / 2.0 + rx * scale,
@@ -269,19 +317,22 @@ public static class SkinRenderer3D
     {
         private readonly byte[] _texture;
         private readonly float[] _depth;
+        private readonly RenderBuffer? _buffer;
         private int[]? _fragmentHeads;
         private List<Fragment>? _fragments;
         public byte[] Pixels { get; }
         public int Width { get; }
         public int Height { get; }
 
-        public Frame(byte[] texture, int width, int height)
+        public Frame(byte[] texture, int width, int height, RenderBuffer? buffer)
         {
             Width = width;
             Height = height;
             _texture = texture;
-            Pixels = new byte[checked(width * height * 4)];
-            _depth = new float[checked(width * height)];
+            _buffer = buffer;
+            Pixels = buffer?.Pixels ?? new byte[checked(width * height * 4)];
+            _depth = buffer?.Depth ?? new float[checked(width * height)];
+            if (buffer is not null) Array.Clear(Pixels);
             Array.Fill(_depth, float.NegativeInfinity);
         }
 
@@ -329,9 +380,10 @@ public static class SkinRenderer3D
         {
             if (_fragmentHeads is null)
             {
-                _fragmentHeads = new int[_depth.Length];
+                _fragmentHeads = _buffer is null ? new int[_depth.Length] : _buffer.FragmentHeads ??= new int[_depth.Length];
                 Array.Fill(_fragmentHeads, -1);
-                _fragments = new List<Fragment>();
+                _fragments = _buffer is null ? new List<Fragment>() : _buffer.Fragments ??= new List<Fragment>();
+                _fragments.Clear();
             }
             var fragments = _fragments!;
             int head = _fragmentHeads[pixel];

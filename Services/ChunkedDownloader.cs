@@ -1,211 +1,96 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Net.Http;
+using System.Net;
 using System.Net.Http.Headers;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace LinxLauncher.Services;
 
-/// <summary>
-/// 单文件多线程下载：把文件切成若干块，用 Range 请求并发拉，最后合并。
-///
-/// IDM 那类工具的核心就是这件事——一个 500 MB 的包，单线程只能吃满
-/// 一条连接的速度；切成 8 块并发，通常能接近带宽上限。
-///
-/// 约束：
-/// - 服务器必须支持 Range（返回 206）。不支持就退回单线程，不能硬拆。
-/// - 拿不到 Content-Length 也不拆，否则块边界算不出来。
-/// - 分块只在 .part 临时目录里拼，全下完才合并成最终文件，中途取消不留半成品。
-/// </summary>
+/// <summary>Toolbox file transfers share a bounded range budget. An unproven range falls back to the single-stream transport.</summary>
 public static class ChunkedDownloader
 {
-    /// <summary>低于这个大小的文件不值得拆（拆分开销比收益大）。</summary>
-    private const long MinChunkedSize = 1024 * 1024; // 1 MB
-
-    /// <summary>单块最小字节数，避免切成几千个碎块把服务器打爆。</summary>
-    private const long MinChunkBytes = 512 * 1024; // 512 KB
-
-    private const int BufferSize = 65536;
-
-    /// <summary>
-    /// 下载一个文件。返回 (是否成功, 实际字节数, 说明)。
-    /// <paramref name="chunks"/> 是期望的分块数；服务器不支持或文件太小时会自动降级。
-    /// </summary>
-    public static async Task<(bool ok, long bytes, string note)> DownloadAsync(
-        string url,
-        string dest,
-        int chunks,
-        Action<long>? onBytes,
-        CancellationToken ct)
+    public static async Task<(bool ok, long bytes, string note)> DownloadAsync(string url, string dest, int chunks,
+        Action<long>? onBytes, CancellationToken ct)
     {
-        var dir = Path.GetDirectoryName(dest);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-        // ---- 1. 探一下：能不能分块，总多大 ----
-        long total = 0;
-        bool rangeOk = false;
-
+        string parent = Path.GetDirectoryName(Path.GetFullPath(dest))!;
+        Directory.CreateDirectory(parent);
+        string work = Path.Combine(parent, ".xml-chunks-" + Guid.NewGuid().ToString("N"));
+        long reported = 0;
         try
         {
-            using var probe = new HttpRequestMessage(HttpMethod.Get, url);
-            probe.Headers.Range = new RangeHeaderValue(0, 0);
-
-            using var resp = await Http.Client.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, ct);
-
-            if (resp.StatusCode == System.Net.HttpStatusCode.PartialContent)
+            long total = 0;
+            EntityTagHeaderValue? tag = null;
+            Uri? effective = null;
+            if (chunks > 1)
             {
-                rangeOk = true;
-                // Content-Range: bytes 0-0/12345
-                total = resp.Content.Headers.ContentRange?.Length ?? 0;
+                using var slot = await Http.TakeTransferSlotAsync(ct);
+                using var probe = new HttpRequestMessage(HttpMethod.Get, url);
+                probe.Headers.Range = new RangeHeaderValue(0, 0);
+                probe.Headers.AcceptEncoding.ParseAdd("identity");
+                using var response = await Http.TransferClient.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (response.StatusCode == HttpStatusCode.PartialContent && response.Content.Headers.ContentRange is { Unit: "bytes", From: 0, To: 0, Length: > 0 } r &&
+                    response.Headers.ETag is { IsWeak: false } strong && response.Content.Headers.ContentEncoding.Count == 0)
+                { total = r.Length.Value; tag = strong; effective = response.RequestMessage?.RequestUri; }
             }
-            else if (resp.StatusCode == System.Net.HttpStatusCode.OK)
+            int count = (int)Math.Min(Math.Clamp(chunks, 1, 16), total / (512 * 1024));
+            if (count >= 2 && tag != null)
             {
-                // 服务器忽略 Range，整份都回来了
-                total = resp.Content.Headers.ContentLength ?? 0;
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return (false, 0, "探测地址失败：" + ex.Message);
-        }
-
-        // ---- 2. 不能分块就走单线程 ----
-        if (!rangeOk || total <= 0 || total < MinChunkedSize)
-        {
-            try
-            {
-                await Http.DownloadToFileAsync(url, dest, onBytes, ct);
-                var size = File.Exists(dest) ? new FileInfo(dest).Length : 0;
-                return (true, size, rangeOk ? "" : "服务器不支持分段，已用单线程下载");
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                return (false, 0, ex.Message);
-            }
-        }
-
-        // ---- 3. 分块并发 ----
-        int want = Math.Max(1, Math.Min(chunks, (int)(total / MinChunkBytes)));
-        long chunkSize = total / want;
-
-        var partDir = dest + ".parts";
-        try { if (Directory.Exists(partDir)) Directory.Delete(partDir, true); } catch { }
-        Directory.CreateDirectory(partDir);
-
-        long done = 0;
-        var errors = new List<Exception>();
-        var errLock = new object();
-
-        using var gate = new SemaphoreSlim(Math.Max(1, want));
-
-        var tasks = Enumerable.Range(0, want).Select(async i =>
-        {
-            long start = (long)i * chunkSize;
-            long end = i == want - 1 ? total - 1 : start + chunkSize - 1;
-            var partPath = Path.Combine(partDir, $"part{i:D3}");
-
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                ct.ThrowIfCancellationRequested();
-
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                request.Headers.Range = new RangeHeaderValue(start, end);
-
-                using var resp = await Http.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-
-                if (resp.StatusCode != System.Net.HttpStatusCode.PartialContent)
+                Directory.CreateDirectory(work);
+                try
                 {
-                    // 探测时支持、真正下的时候不支持，只能整体回退
-                    throw new IOException($"第 {i + 1} 块没有拿到分段响应");
+                    await Parallel.ForEachAsync(Enumerable.Range(0, count), new ParallelOptions { MaxDegreeOfParallelism = count, CancellationToken = ct }, async (i, token) =>
+                    {
+                        long start = total / count * i, end = i == count - 1 ? total - 1 : total / count * (i + 1) - 1;
+                        using var slot = await Http.TakeTransferSlotAsync(token);
+                        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                        request.Headers.Range = new RangeHeaderValue(start, end);
+                        request.Headers.IfRange = new RangeConditionHeaderValue(tag);
+                        request.Headers.AcceptEncoding.ParseAdd("identity");
+                        using var res = await Http.TransferClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                        Http.ObserveSource((res.RequestMessage?.RequestUri ?? new Uri(url)).Host);
+                        var range = res.Content.Headers.ContentRange;
+                        if (res.StatusCode != HttpStatusCode.PartialContent || res.RequestMessage?.RequestUri != effective ||
+                            res.Headers.ETag != null && !res.Headers.ETag.Equals(tag) || res.Content.Headers.ContentEncoding.Count != 0 ||
+                            range?.Unit != "bytes" || range.From != start || range.To != end || range.Length != total ||
+                            (res.Content.Headers.ContentLength is long len && len != end - start + 1)) throw new InvalidDataException("分段标识或范围发生变化。");
+                        using var dst = new FileStream(Path.Combine(work, i.ToString()), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                        using var src = await res.Content.ReadAsStreamAsync(token);
+                        var buffer = new byte[65536];
+                        int read;
+                        while ((read = await src.ReadAsync(buffer, token)) != 0)
+                        {
+                            if (dst.Position + read > end - start + 1) throw new InvalidDataException("分段超过预期长度。");
+                            await dst.WriteAsync(buffer.AsMemory(0, read), token);
+                            Interlocked.Add(ref reported, read); onBytes?.Invoke(read);
+                        }
+                        if (dst.Length != end - start + 1) throw new EndOfStreamException("分段提前结束。");
+                    });
+                    string combined = Path.Combine(work, "full");
+                    using (var output = File.Create(combined))
+                    {
+                        for (int i = 0; i < count; ++i)
+                        { using var input = File.OpenRead(Path.Combine(work, i.ToString())); await input.CopyToAsync(output, ct); }
+                        output.Flush(true);
+                    }
+                    File.Move(combined, dest, true);
+                    return (true, total, "");
                 }
-
-                await using var src = await resp.Content.ReadAsStreamAsync(ct);
-                await using var fs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, true);
-
-                var buffer = new byte[BufferSize];
-                int read;
-                while ((read = await src.ReadAsync(buffer, ct)) > 0)
-                {
-                    await fs.WriteAsync(buffer.AsMemory(0, read), ct);
-                    var n = Interlocked.Add(ref done, read);
-                    onBytes?.Invoke(read);
-                }
+                catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or HttpRequestException) { }
             }
-            catch (OperationCanceledException)
+            long single = 0;
+            await Http.DownloadToFileAsync(url, dest, n =>
             {
-                throw;
-            }
-            catch (Exception ex)
+                single += n;
+                if (single > reported) { onBytes?.Invoke(single - reported); reported = single; }
+            }, ct);
+            return (true, new FileInfo(dest).Length, count >= 2 ? "已重新核对并使用单流下载" : "单流下载");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { return (false, 0, Http.TlsProblem(url, ex) ?? ex.Message); }
+        finally
+        {
+            if (Directory.Exists(work))
             {
-                lock (errLock) errors.Add(ex);
+                foreach (string file in Directory.EnumerateFiles(work)) File.Delete(file);
+                Directory.Delete(work);
             }
-            finally
-            {
-                gate.Release();
-            }
-        }).ToList();
-
-        try
-        {
-            await Task.WhenAll(tasks);
-        }
-        catch (OperationCanceledException)
-        {
-            try { Directory.Delete(partDir, true); } catch { }
-            throw;
-        }
-
-        if (errors.Count > 0)
-        {
-            try { Directory.Delete(partDir, true); } catch { }
-            return (false, 0, errors[0].Message);
-        }
-
-        // ---- 4. 合并 ----
-        try
-        {
-            var tmp = dest + ".part";
-            await using (var output = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, true))
-            {
-                for (int i = 0; i < want; i++)
-                {
-                    var partPath = Path.Combine(partDir, $"part{i:D3}");
-                    if (!File.Exists(partPath)) throw new IOException($"第 {i + 1} 块缺失，下载不完整");
-
-                    await using var part = File.OpenRead(partPath);
-                    await part.CopyToAsync(output, ct);
-                }
-            }
-
-            var actual = new FileInfo(tmp).Length;
-            if (actual != total)
-                return (false, actual, $"大小不符：期望 {total}，实际 {actual}");
-
-            if (File.Exists(dest)) File.Delete(dest);
-            File.Move(tmp, dest);
-            Directory.Delete(partDir, true);
-
-            return (true, actual, "");
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return (false, 0, ex.Message);
         }
     }
 }

@@ -1,246 +1,233 @@
-using System;
 using System.IO;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Net.Http;
+using Microsoft.UI.Xaml.Media;
 
 namespace LinxLauncher.Services;
 
-/// <summary>
-/// 「当前用哪个账户进游戏」的唯一入口。
-///
-/// 真正的账户列表在 <see cref="AccountStore"/>（accounts.json），这里只做三件事：
-///   1. 给界面 / 启动流程提供当前账户（名字、UUID、令牌）；
-///   2. 正版令牌快过期时自动续期，并把新令牌写回账户列表；
-///   3. 把旧代码还在读的 settings 字段同步一份（向导、设置页不用改）。
-/// </summary>
+public sealed record GameIdentity(string AccountId, string Name, string Uuid, bool IsMicrosoft, Guid Generation);
+
+// A class deliberately has no generated ToString which could include a credential.
+public sealed class GameCredentials
+{
+    internal GameCredentials(GameAccount account)
+    {
+        Identity = AccountService.IdentityOf(account);
+        AccessToken = account.IsMicrosoft ? account.AccessToken! : "0";
+        ExpiresAt = account.ExpiresAt;
+        Xuid = account.IsMicrosoft ? account.Xuid ?? "" : "";
+    }
+
+    public GameIdentity Identity { get; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string AccessToken { get; }
+    public string UserType => Identity.IsMicrosoft ? "msa" : "legacy";
+    public string Xuid { get; }
+    public DateTime? ExpiresAt { get; }
+    public bool IsUsable => !Identity.IsMicrosoft || ExpiresAt > DateTime.Now.AddMinutes(2);
+    public string ClientId => Identity.IsMicrosoft ? MsAuthService.ClientId : "";
+}
+
+public sealed class GameReauthenticationRequiredException(string message) : Exception(message) { }
+
 public static class AccountService
 {
     public static AccountStore Store => AccountStore.Instance;
-
     public static GameAccount? Current => Store.Current;
-
-    /// <summary>是否正在使用微软正版账号。</summary>
     public static bool IsMicrosoft => Current?.IsMicrosoft == true;
-
-    /// <summary>展示用账号名。</summary>
-    public static string DisplayName
-    {
-        get
-        {
-            var name = Current?.Name;
-            return string.IsNullOrWhiteSpace(name) ? "Steve" : name!;
-        }
-    }
-
-    /// <summary>当前账户的 UUID（离线账户是现算的 OfflinePlayer UUID）。</summary>
+    public static string DisplayName => Current?.Name ?? "未选择游戏角色";
     public static string Uuid => Current?.EffectiveUuid ?? "";
-
-    /// <summary>兼容旧调用：正版头像文件路径。现在头像由皮肤实时渲染，这里只留一个落点。</summary>
     public static string AvatarCacheFile => Path.Combine(Paths.AppData, "ms-avatar.png");
 
-    /// <summary>
-    /// 启动游戏前调用：正版账号令牌快过期时自动续期，然后给出要用的 name / uuid / token。
-    /// </summary>
+    internal static GameIdentity IdentityOf(GameAccount account) =>
+        new(account.Id, account.Name, account.EffectiveUuid, account.IsMicrosoft, account.Generation);
+    public static GameIdentity? Capture(string accountId) => Store.FindById(accountId) is { } a ? IdentityOf(a) : null;
+    public static GameIdentity? CaptureCurrent() => Current is { } a ? IdentityOf(a) : null;
+    public static bool IsValid(GameIdentity identity) => Store.Matches(identity);
+
+    private static GameAccount Require(GameIdentity identity)
+    {
+        var a = Store.FindById(identity.AccountId);
+        if (a == null || a.Generation != identity.Generation) throw new OperationCanceledException("该游戏角色已变更或移除。");
+        return a;
+    }
+
+    public static Task<GameCredentials> ResolveForLaunchAsync(GameIdentity identity, CancellationToken ct) =>
+        ResolveAsync(identity, false, ct);
+
+    internal static async Task<GameCredentials> ResolveAsync(GameIdentity identity, bool forceRefresh, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var account = Require(identity);
+        if (!account.IsMicrosoft) return new GameCredentials(account);
+        if (!Guid.TryParse(account.Uuid, out _)) throw new GameReauthenticationRequiredException("保存的正版角色 UUID 无效。");
+        if (!forceRefresh && account.HasUsableToken) return new GameCredentials(account);
+        var gate = account.RefreshGate;
+        await gate.WaitAsync(ct);
+        try
+        {
+            var latest = Require(identity);
+            if (latest.HasUsableToken && (!forceRefresh || latest.TokenRevision != account.TokenRevision))
+                return new GameCredentials(latest);
+            if (string.IsNullOrWhiteSpace(latest.RefreshToken)) throw new GameReauthenticationRequiredException("请重新登录此 Microsoft 角色。");
+            MsAccount? refreshed;
+            try { refreshed = await MsAuthService.RefreshAsync(latest.RefreshToken, ct); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            { throw new GameReauthenticationRequiredException("Microsoft 续期超时。"); }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or System.Text.Json.JsonException)
+            { throw new GameReauthenticationRequiredException("暂时无法验证此 Microsoft 角色。"); }
+            lock (Store.Gate)
+            {
+                ct.ThrowIfCancellationRequested();
+                latest = Require(identity);
+                if (refreshed == null || !refreshed.IsUsable || GameAccount.NormalizeUuid(refreshed.Uuid) != identity.Uuid)
+                    throw new GameReauthenticationRequiredException("未取得这个角色的有效授权，请重新登录。");
+                CopyTokens(latest, refreshed);
+                Store.Put(latest, false, ct);
+                return new GameCredentials(latest);
+            }
+        }
+        finally { gate.Release(); }
+    }
+
     public static async Task<(string name, string uuid, string token)> ResolveForLaunchAsync(CancellationToken ct)
     {
-        var account = Current;
-
-        if (account is null)
-        {
-            var fallback = string.IsNullOrWhiteSpace(AppState.Settings.PlayerName) ? "Steve" : AppState.Settings.PlayerName!;
-            return (fallback, GameAccount.OfflineUuid(fallback), "0");
-        }
-
-        if (account.IsMicrosoft)
-        {
-            try
-            {
-                if (!account.HasUsableToken && !string.IsNullOrEmpty(account.RefreshToken))
-                {
-                    Log.Info($"正版令牌即将过期，正在为 {account.Name} 续期…");
-                    var refreshed = await MsAuthService.RefreshAsync(account.RefreshToken!, ct);
-                    if (refreshed is not null)
-                    {
-                        CopyMicrosoftTokens(account, refreshed);
-                        Store.Touch(account);
-                    }
-                }
-
-                if (!string.IsNullOrEmpty(account.AccessToken))
-                    return (account.Name, account.EffectiveUuid, account.AccessToken!);
-
-                Log.Warn("正版令牌续期失败，这次先用离线身份进游戏。");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("正版令牌续期失败：" + ex.Message);
-            }
-        }
-
-        return (account.Name, account.EffectiveUuid, "0");
+        var target = CaptureCurrent() ?? throw new InvalidOperationException("请先添加游戏角色。");
+        var result = await ResolveForLaunchAsync(target, ct);
+        return (result.Identity.Name, result.Identity.Uuid, result.AccessToken);
     }
 
-    // ================= 账户操作 =================
-
-    /// <summary>添加 / 更新一个离线账户并切成当前。</summary>
     public static GameAccount AddOffline(string name)
     {
-        var acc = Store.Add(new GameAccount
+        name = string.IsNullOrWhiteSpace(name) ? "Steve" : name.Trim();
+        lock (Store.Gate)
         {
-            Kind = "offline",
-            Name = string.IsNullOrWhiteSpace(name) ? "Steve" : name.Trim(),
-            Uuid = GameAccount.OfflineUuid(name)
-        });
-
-        SyncLegacySettings(acc);
-        return acc;
+            var account = Store.Accounts.Find(a => !a.IsMicrosoft && a.Name == name) ?? new GameAccount { Name = name };
+            Store.Put(account, true);
+            SyncLegacySettings();
+            return account;
+        }
     }
 
-    /// <summary>把一条微软登录结果写进账户列表（同名账户会被更新），并切成当前。</summary>
+    // Old MainWindow callers start a device-code flow before calling Apply. Tie that entry to its own cancellation/attempt.
+    private sealed record LoginAttempt(long Attempt, long Selection, CancellationToken Token);
+    private static readonly AsyncLocal<LoginAttempt?> LegacyAttempt = new();
+    internal static void BeginLegacyLogin(CancellationToken ct)
+    {
+        var ticket = Store.BeginLogin();
+        LegacyAttempt.Value = new(ticket.Attempt, ticket.Selection, ct);
+    }
+
     public static GameAccount Apply(MsAccount account)
     {
-        var acc = Store.Add(new GameAccount
-        {
-            Kind = "microsoft",
-            Name = account.Name,
-            Uuid = GameAccount.NormalizeUuid(account.Uuid),
-            AccessToken = account.AccessToken,
-            RefreshToken = account.RefreshToken,
-            ExpiresAt = account.ExpiresAt,
-            SkinModel = string.Equals(account.SkinVariant, "slim", StringComparison.OrdinalIgnoreCase) ? "slim" : "classic"
-        });
-
-        SyncLegacySettings(acc);
-        return acc;
+        var attempt = LegacyAttempt.Value ?? throw new OperationCanceledException("请重新开始登录。");
+        LegacyAttempt.Value = null;
+        return CompleteLogin((attempt.Attempt, attempt.Selection), null, account, attempt.Token);
     }
 
-    /// <summary>切到指定账户（界面上点「使用」）。</summary>
+    internal static GameAccount CompleteLogin((long Attempt, long Selection) ticket, GameIdentity? expected, MsAccount result, CancellationToken ct)
+    {
+        lock (Store.Gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            Store.CheckLogin(ticket, expected);
+            if (!result.IsUsable || string.IsNullOrWhiteSpace(result.Name) || !Guid.TryParse(result.Uuid, out var uuid))
+                throw new InvalidDataException("Microsoft 未返回有效的游戏角色。");
+            var id = uuid.ToString("N");
+            if (expected != null && (!expected.IsMicrosoft || expected.Uuid != id))
+                throw new InvalidDataException($"需要角色「{expected.Name}」，此次登录的是「{result.Name}」。");
+            var account = expected != null ? Require(expected) : Store.Accounts.Find(a => a.IsMicrosoft && a.EffectiveUuid == id);
+            account ??= new GameAccount { Kind = "microsoft", SkinModel = result.SkinVariant == "slim" ? "slim" : "classic" };
+            account.Generation = Guid.NewGuid();
+            CopyTokens(account, result);
+            account.RefreshToken = result.RefreshToken;
+            Store.Put(account, expected == null, ct);
+            Store.BeginLogin(); // Consume this result exactly once.
+            SyncLegacySettings();
+            return account;
+        }
+    }
+
+    private static void CopyTokens(GameAccount account, MsAccount result)
+    {
+        account.Name = result.Name;
+        account.Uuid = GameAccount.NormalizeUuid(result.Uuid);
+        account.AccessToken = result.AccessToken;
+        if (!string.IsNullOrWhiteSpace(result.RefreshToken)) account.RefreshToken = result.RefreshToken;
+        account.ExpiresAt = result.ExpiresAt;
+        account.Xuid = result.Xuid ?? account.Xuid;
+        account.TokenRevision++;
+    }
+
     public static void SetCurrent(string accountId)
     {
-        Store.SetCurrent(accountId);
-        SyncLegacySettings(Current);
+        lock (Store.Gate) { Store.SetCurrent(accountId); SyncLegacySettings(); }
     }
 
-    /// <summary>设置页改了「玩家名（离线）」：同步到当前离线账户，避免两处名字不一样。</summary>
-    public static void RenameCurrentOffline(string name)
+    public static bool RenameCurrentOffline(string name)
     {
-        var acc = Current;
-        if (acc is null || acc.IsMicrosoft) return;
-        if (string.IsNullOrWhiteSpace(name) || string.Equals(acc.Name, name, StringComparison.Ordinal)) return;
-
-        acc.Name = name.Trim();
-        acc.Uuid = GameAccount.OfflineUuid(acc.Name);
-        Store.Touch(acc);
+        if (CaptureCurrent() is not { IsMicrosoft: false } role) return false;
+        try { RenameOffline(role, name); return true; }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            // The general settings page may already have saved the draft to the old field.
+            SyncLegacySettings();
+            return false;
+        }
     }
 
-    /// <summary>切回离线账户（不动正版刷新令牌，下次还能直接切回来）。</summary>
+    public static void RenameOffline(GameIdentity role, string name)
+    {
+        name = name.Trim();
+        lock (Store.Gate)
+        {
+            var a = Require(role);
+            if (a.IsMicrosoft || name.Length == 0 || a.Name == name) return;
+            if (Store.Accounts.Any(other => other.Id != a.Id && !other.IsMicrosoft && other.Name == name))
+                throw new InvalidDataException("已有同名离线角色，请选择其他名字。");
+            a.Name = name;
+            a.Uuid = GameAccount.OfflineUuid(name);
+            a.Generation = Guid.NewGuid();
+            Store.Put(a, false);
+            SyncLegacySettings();
+        }
+    }
+
     public static void UseOffline()
     {
-        var offline = Store.Accounts.FirstOrDefault(a => !a.IsMicrosoft);
-        if (offline is null)
-        {
-            AddOffline(string.IsNullOrWhiteSpace(AppState.Settings.PlayerName) ? "Steve" : AppState.Settings.PlayerName!);
-            return;
-        }
-
-        Store.SetCurrent(offline.Id);
-        SyncLegacySettings(offline);
+        if (Store.Accounts.Find(a => !a.IsMicrosoft) is { } a) SetCurrent(a.Id);
+        else AddOffline(AppState.Settings.PlayerName ?? "Steve");
     }
 
     public static void SwitchToMicrosoft()
     {
-        var ms = Store.Accounts.FirstOrDefault(a => a.IsMicrosoft);
-        if (ms is null) return;
-
-        Store.SetCurrent(ms.Id);
-        SyncLegacySettings(ms);
+        if (Store.Accounts.Find(a => a.IsMicrosoft) is { } a) SetCurrent(a.Id);
     }
 
-    /// <summary>退出当前正版账号：从列表里删掉它（离线账户不受影响）。</summary>
-    public static void Logout()
-    {
-        var account = Current;
-        if (account is null) return;
-
-        if (account.IsMicrosoft)
-        {
-            Store.Remove(account.Id);
-            UseOffline();
-        }
-
-        SyncLegacySettings(Current);
-    }
-
+    public static void Logout() { if (Current is { IsMicrosoft: true } a) Remove(a.Id); }
     public static void Remove(string accountId)
     {
-        Store.Remove(accountId);
-        SyncLegacySettings(Current);
+        lock (Store.Gate) { Store.Remove(accountId); SyncLegacySettings(); }
     }
 
-    /// <summary>账户信息（续期、换皮肤）保存并通知界面。</summary>
     public static void Save(GameAccount account) => Store.Touch(account);
-
-    // ================= 皮肤 / 头像 =================
-
-    /// <summary>兼容旧调用：现在不下载 mc-heads 头像了，皮肤渲染由 SkinService 负责。</summary>
     public static Task<string?> EnsureAvatarAsync(CancellationToken ct) => Task.FromResult<string?>(null);
-
-    /// <summary>当前账户的头像（没有皮肤返回 null，界面回退到首字母）。</summary>
-    public static Task<Microsoft.UI.Xaml.Media.ImageSource?> GetAvatarAsync(int size = 60)
+    public static Task<ImageSource?> GetAvatarAsync(int size = 60)
     {
-        var account = Current;
-        return SkinService.RenderAvatarAsync(account?.SkinPath, size, account?.SkinModel ?? "classic");
+        var a = Current;
+        return SkinService.RenderAvatarAsync(a?.SkinPath, size, a?.SkinModel ?? "classic");
     }
 
-    // ================= 内部 =================
-
-    private static void CopyMicrosoftTokens(GameAccount target, MsAccount source)
+    internal static void SyncLegacySettings()
     {
-        target.AccessToken = source.AccessToken;
-        target.RefreshToken = string.IsNullOrEmpty(source.RefreshToken) ? target.RefreshToken : source.RefreshToken;
-        target.ExpiresAt = source.ExpiresAt;
-        target.Uuid = GameAccount.NormalizeUuid(source.Uuid);
-        target.Name = source.Name;
-        if (!string.IsNullOrEmpty(source.SkinVariant))
-            target.SkinModel = string.Equals(source.SkinVariant, "slim", StringComparison.OrdinalIgnoreCase) ? "slim" : "classic";
-    }
-
-    /// <summary>
-    /// 旧代码（新手向导、设置页、托盘菜单）还在读 settings 里的 MsName / PlayerName / UseMsAccount，
-    /// 这里把当前账户同步过去，免得两套数据打架。
-    /// </summary>
-    private static void SyncLegacySettings(GameAccount? account)
-    {
-        try
-        {
-            var s = AppState.Settings;
-            if (account is null)
-            {
-                s.UseMsAccount = false;
-                return;
-            }
-
-            if (account.IsMicrosoft)
-            {
-                s.UseMsAccount = true;
-                s.MsName = account.Name;
-                s.MsUuid = account.Uuid;
-                s.MsAccessToken = account.AccessToken;
-                s.MsRefreshToken = account.RefreshToken;
-                s.MsExpiresAt = account.ExpiresAt;
-            }
-            else
-            {
-                s.UseMsAccount = false;
-                s.PlayerName = account.Name;
-            }
-
-            SettingsService.Save();
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("同步旧设置字段失败：" + ex.Message);
-        }
+        var a = Current;
+        var s = AppState.Settings;
+        s.UseMsAccount = a?.IsMicrosoft == true;
+        s.MsName = a?.IsMicrosoft == true ? a.Name : null;
+        s.MsUuid = null;
+        s.MsAccessToken = null;
+        s.MsRefreshToken = null;
+        s.MsExpiresAt = null;
+        if (a?.IsMicrosoft == false) s.PlayerName = a.Name;
+        SettingsService.Save();
     }
 }

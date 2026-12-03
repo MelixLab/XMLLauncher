@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Linq;
@@ -232,7 +232,7 @@ public sealed class DownloadJob : INotifyPropertyChanged
     }
 }
 
-public sealed class DownloadCenter
+public sealed partial class DownloadCenter
 {
     public ObservableCollection<DownloadJob> Jobs { get; } = new();
 
@@ -276,11 +276,12 @@ public sealed class DownloadCenter
     }
 }
 
-public static class AppState
+public static partial class AppState
 {
     private static bool _inited;
 
     public static AppSettings Settings { get; private set; } = new();
+    public static InstanceCatalog Instances { get; } = new();
     public static VersionService Versions { get; } = new();
     public static GameInstaller Installer { get; } = new();
     public static LoaderService Loaders { get; } = new();
@@ -301,20 +302,48 @@ public static class AppState
         _inited = true;
 
         Settings = SettingsService.Load();
-        Paths.EnsureCore();
-        RefreshInstalled();
+        Paths.EnsureAppData();
+        try
+        {
+            InstanceCatalog.CheckReadable();
+            if (InstanceCatalog.CanUseLibrary(Paths.GameDir) || (InstanceCatalog.SamePath(Paths.GameDir, Paths.DefaultGameDir) &&
+                RootAccess.Inspect(Paths.GameDir).Status == RootStatus.Missing && !InstanceCatalog.WasRegistered(Paths.GameDir))) Paths.EnsureCore();
+            Instances.ReconcileInterrupted();
+            SelectedVersion = Settings.LastVersionId ?? "";
+            RefreshInstalled();
+            if (InstanceRegistryIssue == null) SettingsService.Save();
+        }
+        catch (Exception ex) when (InstanceCatalog.IsStorageError(ex)) { ShowRegistryIssue(ex); }
+    }
 
-        // 首次运行就把默认设置落盘：以前 Save() 因为 _current 没赋值一直静默失败，
-        // 用户改了账号/头像重启就回到默认；这里补一次，至少保证文件存在且可写。
-        SettingsService.Save();
+    public static string? InstanceRegistryIssue { get; private set; }
 
-        if (string.IsNullOrEmpty(SelectedVersion))
-            SelectedVersion = Installed.FirstOrDefault()?.Id ?? Settings.LastVersionId ?? "";
+    private static void ShowRegistryIssue(Exception ex)
+    {
+        var message = InstanceCatalog.DescribeReadIssue(ex);
+        bool changed = message != InstanceRegistryIssue;
+        InstanceRegistryIssue = message;
+        Installed.Clear();
+        SelectedVersion = "";
+        if (changed)
+        {
+            Log.Warn(message);
+            App.UI?.TryEnqueue(() => MainWindow.Instance?.Toast("实例登记暂不可用，原件已保留。请在版本列表打开「查看实例登记问题」。", true));
+        }
+        InstalledChanged?.Invoke();
     }
 
     public static void RefreshInstalled()
     {
-        var list = Versions.ScanInstalled();
+        List<LocalVersion> list;
+        try
+        {
+            InstanceCatalog.CheckReadable();
+            list = Versions.ScanInstalled();
+            SettingsService.BindInstances();
+            InstanceRegistryIssue = null;
+        }
+        catch (Exception ex) when (InstanceCatalog.IsStorageError(ex)) { ShowRegistryIssue(ex); return; }
 
         // 装了加载器之后，原版那条可以从界面里藏起来（文件保留，随时能恢复）
         var hidden = Settings.HiddenVersions ?? new List<string>();

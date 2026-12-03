@@ -9,36 +9,41 @@
     Background="Transparent"
     SizeChanged="Page_SizeChanged">
 
-    <ScrollViewer Style="{StaticResource PageScrollStyle}">
-        <!-- 先撑满视口，再由内层 MaxWidth 容器居中，避免滚动区按期望宽度计算偏移。 -->
-        <Grid>
-            <Grid x:Name="ContentGrid" Style="{StaticResource PageContentStyle}">
+    <Grid x:Name="ContentGrid" Style="{StaticResource PageContentStyle}" RowDefinitions="Auto,Auto,*" RowSpacing="12">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="下载" />
+            <Button x:Name="ClearButton" Grid.Column="1" VerticalAlignment="Center" Click="Clear_Click"
+                    Content="清除已结束" Visibility="Collapsed" />
+        </Grid>
+        <TextBlock x:Name="ReadError" Grid.Row="1" Visibility="Collapsed" Style="{StaticResource BodyTextStyle}"
+                   TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
+        <ScrollViewer x:Name="TaskScroll" Grid.Row="2" Style="{StaticResource PageScrollStyle}" Visibility="Collapsed">
                 <StackPanel Spacing="24">
-                    <Grid ColumnSpacing="16" RowSpacing="11">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="下载" />
-                        <Button
-                            x:Name="ClearButton"
-                            Grid.Column="1"
-                            VerticalAlignment="Center"
-                            Click="Clear_Click"
-                            Content="清除已结束"
-                            Visibility="Collapsed" />
-                        <TextBlock
-                            Grid.Row="1"
-                            Grid.ColumnSpan="2"
-                            Style="{StaticResource PageSubtitleTextStyle}"
-                            Text="安装进度、当前文件与传输速率。任务在后台继续，切页不会中断。"
-                            TextWrapping="Wrap" />
-                    </Grid>
-
+                    <ItemsControl x:Name="PlanList">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="services:DownloadTaskRow">
+                                <Border services:CardAppearance.IsCard="True" Padding="16" Margin="0,0,0,8"
+                                    Background="{ThemeResource CardBackgroundBrush}" BorderBrush="{ThemeResource DividerBrush}" BorderThickness="1" CornerRadius="8">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="{x:Bind Title}" Style="{StaticResource SectionTitleTextStyle}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{x:Bind StatusText}" />
+                                        <TextBlock Text="{x:Bind PathText}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                        <TextBlock Text="{x:Bind TransferText}" Visibility="{x:Bind Transfer}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{x:Bind Detail}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <Button Content="继续" Visibility="{x:Bind Resume}" Tag="{x:Bind}" Click="ResumePlan_Click" />
+                                            <Button Content="暂停" Visibility="{x:Bind Pause}" Tag="{x:Bind}" Click="PausePlan_Click" />
+                                            <Button Content="选择补件" Visibility="{x:Bind Supply}" Tag="{x:Bind}" Click="SupplyPlan_Click" />
+                                            <Button Content="重新关联" Visibility="{x:Bind Rebind}" Tag="{x:Bind}" Click="RebindPlan_Click" />
+                                            <Button Content="取消" Visibility="{x:Bind Cancel}" Tag="{x:Bind}" Click="CancelPlan_Click" />
+                                            <Button Content="释放暂存" Visibility="{x:Bind Release}" Tag="{x:Bind}" Click="ReleasePlan_Click" />
+                                            <Button Content="查看结果" Visibility="{x:Bind Open}" Tag="{x:Bind}" Click="OpenPlan_Click" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
                     <StackPanel x:Name="RunningPanel" Spacing="12" Visibility="Collapsed">
                         <TextBlock
                             x:Name="RunningTitle"
@@ -96,45 +101,8 @@
                         </ListView>
                     </StackPanel>
 
-                    <Border services:CardAppearance.IsCard="True"
-                        x:Name="EmptyPanel"
-                        Padding="20,36"
-                        Background="{ThemeResource CardBackgroundBrush}"
-                        BorderBrush="{ThemeResource DividerBrush}"
-                        BorderThickness="1"
-                        CornerRadius="8">
-                        <StackPanel HorizontalAlignment="Center" Spacing="8">
-                            <FontIcon
-                                HorizontalAlignment="Center"
-                                FontSize="26"
-                                Foreground="{ThemeResource SecondaryTextBrush}"
-                                Glyph="&#xE896;" />
-                            <TextBlock
-                                HorizontalAlignment="Center"
-                                Style="{StaticResource BodyTextStyle}"
-                                Text="当前没有下载任务"
-                                TextAlignment="Center"
-                                TextWrapping="Wrap" />
-                            <TextBlock
-                                HorizontalAlignment="Center"
-                                Style="{StaticResource CaptionTextStyle}"
-                                Text="到版本库选择版本，开始下载并安装。"
-                                TextAlignment="Center"
-                                TextWrapping="Wrap" />
-                            <Button
-                                Margin="0,8,0,0"
-                                HorizontalAlignment="Center"
-                                Click="GoVersions_Click"
-                                Content="打开版本库" />
-                        </StackPanel>
-                    </Border>
-
                     <StackPanel x:Name="HistoryPanel" Spacing="12" Visibility="Collapsed">
                         <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="历史记录" />
-                        <TextBlock
-                            Style="{StaticResource CaptionTextStyle}"
-                            Text="需要重新下载时，请回到原安装入口选择版本或 Mod。"
-                            TextWrapping="Wrap" />
                         <ListView
                             x:Name="HistoryList"
                             IsItemClickEnabled="False"
@@ -175,7 +143,13 @@
                             Content="打开版本库" />
                     </StackPanel>
                 </StackPanel>
-            </Grid>
-        </Grid>
-    </ScrollViewer>
+        </ScrollViewer>
+        <StackPanel x:Name="EmptyPanel" Grid.Row="2" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="12">
+            <FontIcon x:Name="StateIcon" Glyph="&#xE896;" FontSize="48" Foreground="{ThemeResource SecondaryTextBrush}" />
+            <TextBlock x:Name="StateText" Text="正在读取下载任务…" Style="{StaticResource BodyTextStyle}"
+                       TextAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+            <Button x:Name="VersionsButton" HorizontalAlignment="Center" Click="GoVersions_Click" Content="打开版本库" Visibility="Collapsed" />
+            <Button x:Name="RetryButton" HorizontalAlignment="Center" Click="Retry_Click" Content="重试" Visibility="Collapsed" />
+        </StackPanel>
+    </Grid>
 </Page>

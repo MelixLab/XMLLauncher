@@ -52,12 +52,16 @@ public static class InteractionMotion
         States.Add(button, new MotionState(button, target));
     }
 
+    internal static void SetHovered(ButtonBase button, bool hovered)
+    {
+        if (States.TryGetValue(button, out var state)) state.SetHovered(hovered);
+    }
+
     private sealed class MotionState
     {
         private readonly ButtonBase _source;
         private readonly FrameworkElement _target;
         private readonly UISettings _settings = new();
-        private readonly AccessibilitySettings _accessibility = new();
         private bool _loaded;
         private bool _hovered;
         private bool _pressed;
@@ -92,6 +96,7 @@ public static class InteractionMotion
             if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
                 _settings.AnimationsEnabledChanged += AnimationsChanged;
             // AccessibilitySettings.HighContrastChanged 在无 CoreWindow 的桌面环境可能订阅失败。
+            ThemeService.AppearanceChanged += Update;
             _settings.ColorValuesChanged += ColorsChanged;
             UpdateCenter();
             Update();
@@ -107,6 +112,7 @@ public static class InteractionMotion
             _source.UnregisterPropertyChangedCallback(Microsoft.UI.Xaml.Controls.Control.IsEnabledProperty, _enabledToken);
             if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
                 _settings.AnimationsEnabledChanged -= AnimationsChanged;
+            ThemeService.AppearanceChanged -= Update;
             _settings.ColorValuesChanged -= ColorsChanged;
             _hovered = _pressed = false;
             _destination = null;
@@ -137,13 +143,14 @@ public static class InteractionMotion
         {
             // 触摸松开后不留下鼠标式放大。
             if (args.Pointer.PointerDeviceType == PointerDeviceType.Touch) return;
-            _hovered = true;
-            Update();
+            SetHovered(true);
         }
 
-        private void PointerExited(object sender, PointerRoutedEventArgs args)
+        private void PointerExited(object sender, PointerRoutedEventArgs args) => SetHovered(false);
+
+        public void SetHovered(bool hovered)
         {
-            _hovered = false;
+            _hovered = hovered;
             Update();
         }
 
@@ -168,11 +175,13 @@ public static class InteractionMotion
             if (!_loaded) return;
             bool wasPressed = _pressed;
             _pressed = _source.IsPressed;
-            bool animate = _source.IsEnabled && _settings.AnimationsEnabled && !_accessibility.HighContrast;
+            var amount = (float)WindowAppearance.MotionAmount;
+            bool animate = _source.IsEnabled && amount > 0;
             float destination = !animate ? 1f
                 : _pressed ? (float)Math.Clamp(GetPressedScale(_source), 0.95, 1)
                 : _hovered ? (float)Math.Clamp(GetHoverScale(_source), 1, 1.02)
                 : 1f;
+            destination = 1 + (destination - 1) * amount;
             if (_destination == destination) return;
             _destination = destination;
             var value = new Vector3(destination, destination, 1);

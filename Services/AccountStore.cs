@@ -29,6 +29,19 @@ public sealed class GameAccount
 
     public string? AccessToken { get; set; }
     public string? RefreshToken { get; set; }
+    public string? Xuid { get; set; }
+
+    [JsonIgnore]
+    internal Guid Generation { get; set; } = Guid.NewGuid();
+
+    [JsonIgnore]
+    internal SemaphoreSlim RefreshGate { get; set; } = new(1, 1);
+
+    [JsonIgnore]
+    internal long TokenRevision { get; set; }
+
+    [JsonIgnore]
+    internal long SkinRevision { get; set; }
     public DateTime? ExpiresAt { get; set; }
 
     /// <summary>"classic" 或 "slim"（细手臂）。</summary>
@@ -53,7 +66,7 @@ public sealed class GameAccount
 
     /// <summary>进游戏 / 显示用的 UUID：正版用档案里的，离线按名字算。</summary>
     [JsonIgnore]
-    public string EffectiveUuid => !string.IsNullOrWhiteSpace(Uuid) ? Uuid! : OfflineUuid(Name);
+    public string EffectiveUuid => IsMicrosoft ? NormalizeUuid(Uuid) : OfflineUuid(Name);
 
     /// <summary>皮肤 PNG 的完整路径；没设置或文件被删了返回空串。</summary>
     [JsonIgnore]
@@ -73,7 +86,7 @@ public sealed class GameAccount
     /// <summary>令牌还能不能直接用（留 2 分钟余量）。</summary>
     [JsonIgnore]
     public bool HasUsableToken =>
-        IsMicrosoft && !string.IsNullOrEmpty(AccessToken) &&
+        IsMicrosoft && !string.IsNullOrWhiteSpace(AccessToken) && AccessToken != "0" &&
         ExpiresAt is { } exp && exp > DateTime.Now.AddMinutes(2);
 
     /// <summary>Java 的 OfflinePlayer UUID（nameUUIDFromBytes("OfflinePlayer:" + name)）。</summary>
@@ -97,247 +110,199 @@ public sealed class GameAccount
     public static string NormalizeUuid(string? uuid) =>
         string.IsNullOrWhiteSpace(uuid) ? "" : uuid!.Replace("-", "").Trim().ToLowerInvariant();
 
-    public GameAccount Clone() => new()
-    {
-        Id = Id,
-        Kind = Kind,
-        Name = Name,
-        Uuid = Uuid,
-        AccessToken = AccessToken,
-        RefreshToken = RefreshToken,
-        ExpiresAt = ExpiresAt,
-        SkinModel = SkinModel,
-        SkinFile = SkinFile,
-        SkinSource = SkinSource,
-        AddedAt = AddedAt
-    };
+    // Strings are immutable. Clones intentionally share only the per-role refresh lock.
+    public GameAccount Clone() => (GameAccount)MemberwiseClone();
 }
 
 /// <summary>accounts.json 的磁盘格式。</summary>
 public sealed class AccountBook
 {
+    public int SchemaVersion { get; set; }
+    public Guid Revision { get; set; }
     public string? CurrentId { get; set; }
     public List<GameAccount> Accounts { get; set; } = new();
 }
 
-/// <summary>
-/// 账户仓库：读写 accounts.json、维护「当前用哪个账户」。
-///
-/// 老版本把正版账号直接摊在 settings.json 里（MsName / MsRefreshToken …）。
-/// <see cref="Load"/> 会把那份数据迁移成一条正版账户，迁移后只在 accounts.json 里维护，
-/// settings 里的旧字段保持原样不动（回退到旧版本也不会丢账号）。
-/// </summary>
+/// <summary>只发布已落盘的账号表。调用方拿到的是独立副本。</summary>
 public sealed class AccountStore
 {
-    private static AccountStore? _current;
-    private static readonly object Gate = new();
+    private static readonly Lazy<AccountStore> Shared = new(Load);
+    internal readonly object Gate = new();
+    private AccountBook _book = new();
+    private long _loginAttempt;
+    private long _selectionRevision;
 
-    public static AccountStore Instance
-    {
-        get
-        {
-            lock (Gate) return _current ??= Load();
-        }
-    }
-
-    public List<GameAccount> Accounts { get; } = new();
-
-    public string? CurrentId { get; private set; }
-
-    /// <summary>当前账户；列表为空时返回 null（调用方自己兜底）。</summary>
-    public GameAccount? Current
-    {
-        get
-        {
-            var hit = Accounts.FirstOrDefault(a => a.Id == CurrentId);
-            if (hit is not null) return hit;
-
-            var first = Accounts.FirstOrDefault();
-            if (first is not null) CurrentId = first.Id;
-            return first;
-        }
-    }
-
-    /// <summary>列表或当前账户变了就通知界面刷新。</summary>
+    public string? LoadError { get; private set; }
+    public static AccountStore Instance => Shared.Value;
+    public List<GameAccount> Accounts { get { lock (Gate) return _book.Accounts.Select(a => a.Clone()).ToList(); } }
+    public string? CurrentId { get { lock (Gate) return _book.CurrentId; } }
+    public GameAccount? Current { get { lock (Gate) return FindById(_book.CurrentId); } }
     public event Action? Changed;
 
-    private void Raise() => Changed?.Invoke();
+    private static AccountBook ReadBook()
+    {
+        try
+        {
+            return Json.Parse<AccountBook>(File.ReadAllText(Paths.AccountsFile))
+                ?? throw new IOException("账号列表无法读取，原文件已保留。");
+        }
+        catch (System.Text.Json.JsonException) { throw new IOException("账号文件格式有误，原文件已保留。"); }
+    }
 
     public static AccountStore Load()
     {
-        var store = new AccountStore();
-
-        try
+        try { return LoadCore(); }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or UnauthorizedAccessException or InvalidDataException)
         {
-            if (File.Exists(Paths.AccountsFile))
+            return new AccountStore { LoadError = "无法读取或保存游戏账号列表。请检查账号文件与目录权限后重新打开启动器。" };
+        }
+    }
+
+    private static AccountStore LoadCore()
+    {
+        var store = new AccountStore();
+        bool exists = File.Exists(Paths.AccountsFile);
+        var book = exists ? ReadBook() : new AccountBook();
+        store._book = book;
+        if (book.SchemaVersion > 1) throw new InvalidDataException("请使用支持此账号列表的启动器版本。");
+        if (book.Accounts == null || book.Accounts.Any(a => a == null)) throw new InvalidDataException("账号列表损坏。");
+        bool dirty = book.SchemaVersion == 0;
+        // 旧版本每次创建 accounts.json 都已迁移。已存在的列表（包括空列表）优先于旧设置。
+        if (!exists)
+        {
+            var s = AppState.Settings;
+            var offline = new GameAccount { Name = string.IsNullOrWhiteSpace(s.PlayerName) ? "Steve" : s.PlayerName.Trim() };
+            book.Accounts.Add(offline);
+            book.CurrentId = offline.Id;
+            if (Guid.TryParse(s.MsUuid, out var uuid) && !string.IsNullOrEmpty(s.MsRefreshToken))
             {
-                var book = Json.Parse<AccountBook>(File.ReadAllText(Paths.AccountsFile));
-                if (book is not null)
-                {
-                    foreach (var acc in book.Accounts ?? new List<GameAccount>())
-                    {
-                        if (string.IsNullOrWhiteSpace(acc.Id)) acc.Id = Guid.NewGuid().ToString("n");
-                        if (string.IsNullOrWhiteSpace(acc.Kind)) acc.Kind = "offline";
-                        if (string.IsNullOrWhiteSpace(acc.SkinModel)) acc.SkinModel = "classic";
-                        store.Accounts.Add(acc);
-                    }
-                    store.CurrentId = book.CurrentId;
-                }
+                var ms = new GameAccount { Kind = "microsoft", Name = s.MsName ?? "Player", Uuid = uuid.ToString("N"),
+                    AccessToken = s.MsAccessToken, RefreshToken = s.MsRefreshToken, ExpiresAt = s.MsExpiresAt };
+                book.Accounts.Add(ms);
+                if (s.UseMsAccount) book.CurrentId = ms.Id;
             }
         }
-        catch (Exception ex)
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var account in book.Accounts)
         {
-            Log.Warn("读取账户列表失败：" + ex.Message);
+            if (string.IsNullOrWhiteSpace(account.Id) || !ids.Add(account.Id))
+            {
+                account.Id = Guid.NewGuid().ToString("N");
+                ids.Add(account.Id);
+                dirty = true;
+            }
         }
-
-        store.MigrateLegacy();
-        store.EnsureAtLeastOne();
+        if (book.CurrentId != null && !ids.Contains(book.CurrentId) || book.CurrentId == null && ids.Count > 0)
+        {
+            book.CurrentId = book.Accounts.FirstOrDefault()?.Id;
+            dirty = true;
+        }
+        if (dirty) store.Publish(book.Accounts, book.CurrentId, exists);
+        var settings = AppState.Settings;
+        if (settings.MsRefreshToken != null || settings.MsAccessToken != null || settings.MsUuid != null)
+        {
+            // The migration marker is already durable. A failed legacy cleanup is retried on the next load.
+            settings.MsRefreshToken = settings.MsAccessToken = settings.MsUuid = null;
+            settings.MsExpiresAt = null;
+            SettingsService.Save();
+        }
         return store;
     }
 
-    /// <summary>把 settings.json 里的单账户字段搬进账户列表（只搬一次）。</summary>
-    private void MigrateLegacy()
+    // Serialize local writers and reject an outdated process before replacing the book.
+    private void Publish(List<GameAccount> accounts, string? currentId, bool expectedFile = true, CancellationToken ct = default)
     {
-        var s = AppState.Settings;
-
-        var legacyMs = s.MsUuid is not null && !string.IsNullOrEmpty(s.MsRefreshToken);
-        if (legacyMs && Accounts.All(a => !a.IsMicrosoft))
-        {
-            Accounts.Add(new GameAccount
-            {
-                Kind = "microsoft",
-                Name = string.IsNullOrWhiteSpace(s.MsName) ? "Player" : s.MsName!,
-                Uuid = GameAccount.NormalizeUuid(s.MsUuid),
-                AccessToken = s.MsAccessToken,
-                RefreshToken = s.MsRefreshToken,
-                ExpiresAt = s.MsExpiresAt,
-                AddedAt = DateTime.Now
-            });
-
-            if (s.UseMsAccount) CurrentId = Accounts[^1].Id;
-            Log.Info("已把旧版单账户迁移到 accounts.json");
-        }
-
-        // 离线名字也搬过来：旧版 PlayerName 就是唯一那个离线身份
-        var offlineName = string.IsNullOrWhiteSpace(s.PlayerName) ? "Steve" : s.PlayerName!;
-        if (Accounts.All(a => !string.Equals(a.Name, offlineName, StringComparison.OrdinalIgnoreCase)))
-        {
-            Accounts.Add(new GameAccount { Kind = "offline", Name = offlineName, AddedAt = DateTime.Now });
-            if (string.IsNullOrEmpty(CurrentId)) CurrentId = Accounts[^1].Id;
-        }
-
-        Save();
-    }
-
-    /// <summary>无论如何至少留一个能用的账户，避免界面空白 / 启动时没名字。</summary>
-    private void EnsureAtLeastOne()
-    {
-        if (Accounts.Count > 0)
-        {
-            if (CurrentId is null || Accounts.All(a => a.Id != CurrentId)) CurrentId = Accounts[0].Id;
-            return;
-        }
-
-        var name = string.IsNullOrWhiteSpace(AppState.Settings.PlayerName) ? "Steve" : AppState.Settings.PlayerName!;
-        var acc = new GameAccount { Kind = "offline", Name = name, AddedAt = DateTime.Now };
-        Accounts.Add(acc);
-        CurrentId = acc.Id;
-        Save();
-    }
-
-    public void Save()
-    {
+        if (LoadError != null) throw new IOException(LoadError);
+        Directory.CreateDirectory(Paths.AppData);
+        using var writer = new FileStream(Paths.AccountsFile + ".lock", FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+        bool exists = File.Exists(Paths.AccountsFile);
+        if (exists != expectedFile || exists && ReadBook().Revision != _book.Revision)
+            throw new IOException("另一个启动器已更新账号。请重新打开账号列表所在的启动器。");
+        var next = new AccountBook { SchemaVersion = 1, Revision = Guid.NewGuid(), CurrentId = currentId, Accounts = accounts };
+        string temp = Paths.AccountsFile + ".tmp";
         try
         {
-            Directory.CreateDirectory(Paths.AppData);
-            var book = new AccountBook { CurrentId = CurrentId, Accounts = Accounts.ToList() };
-            var json = Json.Write(book);
-
-            var tmp = Paths.AccountsFile + ".tmp";
-            File.WriteAllText(tmp, json);
-
-            if (File.Exists(Paths.AccountsFile)) File.Replace(tmp, Paths.AccountsFile, null);
-            else File.Move(tmp, Paths.AccountsFile);
+            File.WriteAllText(temp, Json.Write(next));
+            ct.ThrowIfCancellationRequested();
+            File.Move(temp, Paths.AccountsFile, true);
         }
-        catch (Exception ex)
-        {
-            Log.Warn("保存账户列表失败：" + ex.Message);
-        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+        _book = next;
     }
 
-    public GameAccount Add(GameAccount account)
+    public GameAccount? FindById(string? id)
     {
-        if (string.IsNullOrWhiteSpace(account.Id)) account.Id = Guid.NewGuid().ToString("n");
-        account.AddedAt = DateTime.Now;
+        lock (Gate) return _book.Accounts.Find(a => a.Id == id)?.Clone();
+    }
 
-        // 同名同类型的账户不重复添加（离线账户尤其容易撞）
-        var dup = Accounts.FirstOrDefault(a =>
-            a.IsMicrosoft == account.IsMicrosoft &&
-            string.Equals(a.Name, account.Name, StringComparison.OrdinalIgnoreCase));
-        if (dup is not null)
+    internal (long Attempt, long Selection) BeginLogin()
+    {
+        lock (Gate) return (++_loginAttempt, _selectionRevision);
+    }
+
+    internal void CheckLogin((long Attempt, long Selection) ticket, GameIdentity? expected)
+    {
+        if (ticket.Attempt != _loginAttempt || (expected == null ? ticket.Selection != _selectionRevision : !Matches(expected)))
+            throw new OperationCanceledException("游戏账号操作已失效。");
+    }
+
+    internal bool Matches(GameIdentity identity)
+    {
+        lock (Gate) return _book.Accounts.Any(a => a.Id == identity.AccountId && a.Generation == identity.Generation);
+    }
+
+    internal GameAccount Put(GameAccount account, bool select, CancellationToken ct = default)
+    {
+        lock (Gate)
         {
-            dup.Kind = account.Kind;
-            dup.Uuid = account.Uuid ?? dup.Uuid;
-            dup.AccessToken = account.AccessToken ?? dup.AccessToken;
-            dup.RefreshToken = account.RefreshToken ?? dup.RefreshToken;
-            dup.ExpiresAt = account.ExpiresAt ?? dup.ExpiresAt;
-            CurrentId = dup.Id;
-            Save();
-            Raise();
-            return dup;
+            var accounts = _book.Accounts.ToList();
+            var index = accounts.FindIndex(a => a.Id == account.Id);
+            if (index < 0) accounts.Add(account.Clone());
+            else accounts[index] = account.Clone();
+            Publish(accounts, select ? account.Id : _book.CurrentId, ct: ct);
+            if (select) _selectionRevision++;
         }
-
-        Accounts.Add(account);
-        CurrentId = account.Id;
-        Save();
-        Raise();
+        Changed?.Invoke();
         return account;
     }
 
     public void SetCurrent(string id)
     {
-        if (Accounts.All(a => a.Id != id)) return;
-        CurrentId = id;
-        Save();
-        Raise();
+        lock (Gate)
+        {
+            if (id == _book.CurrentId || !_book.Accounts.Any(a => a.Id == id)) return;
+            Publish(_book.Accounts, id);
+            _selectionRevision++;
+        }
+        Changed?.Invoke();
     }
 
-    /// <summary>删除账户并顺手清掉它自己的皮肤文件。</summary>
     public void Remove(string id)
     {
-        var acc = Accounts.FirstOrDefault(a => a.Id == id);
-        if (acc is null) return;
-
-        Accounts.Remove(acc);
-
-        try
+        lock (Gate)
         {
-            if (!string.IsNullOrEmpty(acc.SkinFile))
-            {
-                var owned = Accounts.All(a => !string.Equals(a.SkinFile, acc.SkinFile, StringComparison.OrdinalIgnoreCase));
-                var path = Path.Combine(Paths.SkinsDir, acc.SkinFile!);
-                if (owned && File.Exists(path)) File.Delete(path);
-            }
+            var accounts = _book.Accounts.Where(a => a.Id != id).ToList();
+            if (accounts.Count == _book.Accounts.Count) return;
+            Publish(accounts, id == _book.CurrentId ? accounts.FirstOrDefault()?.Id : _book.CurrentId);
+            // 添加流程此时还不知道浏览器选了哪个 UUID。删除任意账号使在途添加请求作废。
+            _selectionRevision++;
         }
-        catch (Exception ex)
-        {
-            Log.Warn("删除账户皮肤失败：" + ex.Message);
-        }
-
-        if (CurrentId == id) CurrentId = Accounts.FirstOrDefault()?.Id;
-        EnsureAtLeastOne();
-        Save();
-        Raise();
+        Changed?.Invoke();
     }
 
-    /// <summary>账户信息有变（续期、换皮肤）时调用：落盘 + 通知界面。</summary>
-    public void Touch(GameAccount account)
+    public void Touch(GameAccount edited)
     {
-        if (Accounts.All(a => a.Id != account.Id)) Accounts.Add(account);
-        Save();
-        Raise();
+        lock (Gate)
+        {
+            var stored = FindById(edited.Id);
+            if (stored == null || edited.Generation != stored.Generation || edited.SkinRevision != stored.SkinRevision)
+                throw new OperationCanceledException("该角色或皮肤已变更，请重新选择。");
+            stored.SkinFile = edited.SkinFile;
+            stored.SkinSource = edited.SkinSource;
+            stored.SkinModel = edited.SkinModel;
+            stored.SkinRevision++;
+            Put(stored, false);
+            edited.SkinRevision = stored.SkinRevision;
+        }
     }
-
-    public GameAccount? FindById(string? id) =>
-        string.IsNullOrWhiteSpace(id) ? null : Accounts.FirstOrDefault(a => a.Id == id);
 }

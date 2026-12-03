@@ -53,6 +53,7 @@ public static class TrayService
     private static IntPtr _hwnd;
     private static IntPtr _icon;
     private static bool _added;
+    internal static bool WindowHidden { get; private set; }
     private static uint _taskbarCreated; // explorer 重启后要重新把图标加回去
     private static WndProcDelegate? _wndProc; // 必须持有委托，否则被 GC 掉会直接崩
 
@@ -81,7 +82,7 @@ public static class TrayService
             }
 
             if (Shell_NotifyIcon(NIM_MODIFY, ref data)) _added = true;
-            else Log.Error("Tray", new InvalidOperationException("托盘图标添加失败"));
+            else { _added = false; Log.Error("Tray", new InvalidOperationException("托盘图标添加失败")); }
         }
         catch (Exception ex)
         {
@@ -137,7 +138,9 @@ public static class TrayService
         {
             var hwnd = MainHwnd();
             if (hwnd == IntPtr.Zero) return;
+            if (!_added) return;
             ShowWindow(hwnd, SW_HIDE);
+            WindowHidden = true;
         }
         catch (Exception ex)
         {
@@ -155,6 +158,8 @@ public static class TrayService
             var hwnd = MainHwnd();
             if (hwnd == IntPtr.Zero) return;
 
+            WindowHidden = false;
+            GameSession.Recalled();
             ShowWindow(hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
@@ -168,6 +173,7 @@ public static class TrayService
     /// <summary>退出整个程序（托盘菜单用）。</summary>
     public static void ExitApp()
     {
+        if (!GameSession.CanClose()) return;
         try
         {
             Hide();

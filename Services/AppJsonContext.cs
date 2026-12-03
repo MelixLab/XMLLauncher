@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LinxLauncher.Models;
@@ -20,6 +20,9 @@ namespace LinxLauncher.Services;
     ReadCommentHandling = JsonCommentHandling.Skip,
     AllowTrailingCommas = true,
     NumberHandling = JsonNumberHandling.AllowReadingFromString)]
+[JsonSerializable(typeof(InstanceRegistry))]
+[JsonSerializable(typeof(LeaseState))]
+[JsonSerializable(typeof(LaunchLifecycleSettings))]
 [JsonSerializable(typeof(AppSettings))]
 [JsonSerializable(typeof(InstanceSettings))]
 [JsonSerializable(typeof(Dictionary<string, InstanceSettings>))]

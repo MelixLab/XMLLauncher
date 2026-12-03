@@ -27,6 +27,35 @@
                     </StackPanel>
                 </StackPanel>
                 <StackPanel>
+                    <TextBlock Text="网络与文件校验" Style="{StaticResource SettingsGroupHeadingStyle}"/>
+                    <StackPanel Spacing="4">
+                        <Border Style="{StaticResource SettingsItemCardStyle}">
+                            <controls:SettingsRow IconGlyph="&#xE774;" Title="下载源" Description="适用于支持来源切换的游戏文件。部分加载器列表由 BMCLAPI 提供。">
+                                <controls:SettingsRow.Editor>
+                                    <ComboBox x:Name="DownloadSourceBox" AutomationProperties.Name="下载源" SelectionChanged="DownloadSource_Changed">
+                                        <ComboBoxItem Content="官方优先"/><ComboBoxItem Content="BMCLAPI 镜像优先"/>
+                                    </ComboBox>
+                                </controls:SettingsRow.Editor>
+                            </controls:SettingsRow>
+                        </Border>
+                        <Border Style="{StaticResource SettingsItemCardStyle}">
+                            <controls:SettingsRow IconGlyph="&#xE896;" Title="文件传输并发上限" Description="游戏、资源与链接下载的分块共用连接名额。更改后从下一次申请连接生效。">
+                                <controls:SettingsRow.Editor>
+                                    <NumberBox x:Name="DownloadLimitBox" Minimum="1" Maximum="32" SmallChange="1" SpinButtonPlacementMode="Inline" ValueChanged="DownloadLimit_Changed" AutomationProperties.Name="文件传输并发上限"/>
+                                </controls:SettingsRow.Editor>
+                            </controls:SettingsRow>
+                        </Border>
+                        <controls:SettingsExpander AutomationProperties.Name="校验与 TLS 诊断">
+                            <controls:SettingsExpander.Header><controls:SettingsRow IconGlyph="&#xE946;" Title="文件校验与 TLS 诊断"/></controls:SettingsExpander.Header>
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="文件按来源清单核验可用的摘要。实例快检核对存在性与大小，深检核验可信摘要并列出未知项。" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="NetworkDiagnostics" IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
+                                <Button Content="刷新诊断" Click="RefreshNetwork_Click"/>
+                            </StackPanel>
+                        </controls:SettingsExpander>
+                    </StackPanel>
+                </StackPanel>
+                <StackPanel>
                     <TextBlock Text="工具与诊断" Style="{StaticResource SettingsGroupHeadingStyle}"/>
                     <StackPanel Spacing="4">
                         <Border Style="{StaticResource SettingsItemCardStyle}">

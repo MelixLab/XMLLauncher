@@ -14,11 +14,11 @@ namespace LinxLauncher.Views;
 /// <summary>
 /// 游戏异常退出窗口。是**独立窗口**：游戏跑起来之后启动器已经最小化到托盘了，
 /// 挂在主窗口上的 ContentDialog 根本看不见。
-/// 同一时间只留一个实例，新的报错会替换掉旧的。
+/// 同一会话的详情窗口可重用。
 /// </summary>
 public sealed partial class LaunchErrorWindow : Window
 {
-    private static LaunchErrorWindow? _open;
+    private static readonly Dictionary<Guid, LaunchErrorWindow> Open = new();
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
@@ -31,7 +31,7 @@ public sealed partial class LaunchErrorWindow : Window
         InitializeComponent();
         _info = info;
 
-        Title = "游戏异常退出";
+        Title = HeadingText.Text = info.Title;
         SummaryText.Text = string.IsNullOrWhiteSpace(info.Summary)
             ? "游戏进程没有正常结束。"
             : info.Summary;
@@ -53,11 +53,13 @@ public sealed partial class LaunchErrorWindow : Window
         }
 
         VersionValue.Text = string.IsNullOrWhiteSpace(info.VersionId) ? "—" : info.VersionId!;
-        ExitValue.Text = info.ExitCode is { } code ? $"{code}  ({DescribeExitCode(code)})" : "—";
+        ExitValue.Text = info.ExitCode is { } code ? $"{code}  ({DescribeExitCode(code)})" : "未取得";
         LogPathValue.Text = string.IsNullOrWhiteSpace(info.LogFile) ? "—" : info.LogFile!;
 
-        LogText.Text = info.LogTail?.Trim() ?? "";
-        OpenLogButton.IsEnabled = !string.IsNullOrWhiteSpace(info.LogFile);
+        LogText.Text = Preview(info);
+        InstanceButton.Visibility = info.InstanceId.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        ExportButton.IsEnabled = info.SessionId != Guid.Empty;
+        OpenLogButton.IsEnabled = File.Exists(info.LogFile);
 
         // 尺寸要等窗口激活后再设，否则会被 WinUI 的默认 1024×768 盖掉。
         Activated += (_, _) =>
@@ -80,7 +82,7 @@ public sealed partial class LaunchErrorWindow : Window
 
         Closed += (_, _) =>
         {
-            if (ReferenceEquals(_open, this)) _open = null;
+            if (Open.GetValueOrDefault(info.SessionId) == this) Open.Remove(info.SessionId);
         };
     }
 
@@ -121,10 +123,10 @@ public sealed partial class LaunchErrorWindow : Window
     {
         try
         {
-            _open?.Close();
+            if (Open.TryGetValue(info.SessionId, out var previous)) previous.Close();
 
             var win = new LaunchErrorWindow(info);
-            _open = win;
+            Open[info.SessionId] = win;
             win.Activate();
         }
         catch (Exception ex)
@@ -144,9 +146,7 @@ public sealed partial class LaunchErrorWindow : Window
                 return;
             }
 
-            var dir = Path.Combine(Paths.AppData, "logs");
-            Directory.CreateDirectory(dir);
-            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+            OpenLogButton.IsEnabled = false;
         }
         catch (Exception ex)
         {
@@ -158,24 +158,8 @@ public sealed partial class LaunchErrorWindow : Window
     {
         try
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("游戏异常退出");
-            sb.AppendLine(_info.Summary);
-            if (!string.IsNullOrWhiteSpace(_info.CrashDetail)) sb.AppendLine("崩溃信息：" + _info.CrashDetail);
-            if (!string.IsNullOrWhiteSpace(_info.Advice)) sb.AppendLine("建议：" + _info.Advice);
-            sb.AppendLine("版本：" + (string.IsNullOrWhiteSpace(_info.VersionId) ? "—" : _info.VersionId));
-            sb.AppendLine("退出码：" + (_info.ExitCode is { } c ? $"{c} ({DescribeExitCode(c)})" : "—"));
-            sb.AppendLine("日志：" + (_info.LogFile ?? "—"));
-            if (!string.IsNullOrWhiteSpace(_info.LogTail))
-            {
-                sb.AppendLine();
-                sb.AppendLine(_info.LogTail);
-            }
-            sb.AppendLine();
-            sb.AppendLine("（提示：请不要截图界面，把上面的日志文件发给信任的人。）");
-
             var package = new DataPackage();
-            package.SetText(sb.ToString());
+            package.SetText(LogText.Text);
             Clipboard.SetContent(package);
 
             CopyButton.Content = "已复制";
@@ -185,6 +169,85 @@ public sealed partial class LaunchErrorWindow : Window
             Log.Error("LaunchErrorWindow", ex);
             CopyButton.Content = "复制失败";
         }
+    }
+
+    private void Instance_Click(object sender, RoutedEventArgs e)
+    {
+        if (_info.InstanceId is not Guid id || MainWindow.Instance == null) return;
+        try
+        {
+            var target = AppState.Instances.Capture(id);
+            if (target.LibraryRoot.Status != RootStatus.Available || target.VersionRoot.Status != RootStatus.Available ||
+                target.GameRoot.Status != RootStatus.Available) throw new IOException();
+            TrayService.ShowMainWindow();
+            MainWindow.Instance.NavigateTo("versions", id);
+            Close();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        { InstanceButton.Content = "原实例已移除或暂不可用"; }
+    }
+
+    private static string Preview(LaunchErrorInfo info) => info.Header + info.LogTail;
+
+    private async void Export_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var input = await Task.Run(_info.OpenExport);
+            long length = input.Length;
+            var preview = new TextBox { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+                Height = 260, FontFamily = LogText.FontFamily, Header = "导出内容" };
+            var previous = new Button { Content = "上一页" };
+            var next = new Button { Content = "下一页" };
+            const int pageSize = 16384;
+            long page = 0;
+            void ShowPage()
+            {
+                long Boundary(long offset)
+                {
+                    if (offset >= length) return length;
+                    input.Position = offset;
+                    while (offset < length && (input.ReadByte() & 0xC0) == 0x80) offset++;
+                    return offset;
+                }
+                var start = Boundary(page * pageSize);
+                int count = (int)(Boundary((page + 1) * pageSize) - start);
+                var bytes = new byte[count];
+                input.Position = start;
+                input.ReadExactly(bytes);
+                preview.Text = Encoding.UTF8.GetString(bytes);
+                previous.IsEnabled = page > 0;
+                next.IsEnabled = start + count < length;
+            }
+            previous.Click += (_, _) => { page--; ShowPage(); };
+            next.Click += (_, _) => { page++; ShowPage(); };
+            var navigation = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            navigation.Children.Add(previous); navigation.Children.Add(next);
+            var panel = new StackPanel { Spacing = 8 }; panel.Children.Add(preview);
+            if (length > pageSize) panel.Children.Add(navigation);
+            ShowPage();
+            var confirm = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "预览本次日志", Content = panel,
+                PrimaryButtonText = "选择导出位置", CloseButtonText = "取消" };
+            FontService.ApplyToDialog(confirm);
+            if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+            var picker = new Windows.Storage.Pickers.FileSavePicker { SuggestedFileName = $"session-{_info.SessionId:N}" };
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+            picker.FileTypeChoices.Add("文本日志", [".txt"]);
+            var file = await picker.PickSaveFileAsync();
+            if (file == null) return;
+            var historyRoot = Path.GetFullPath(Path.Combine(Paths.AppData, "sessions")) + Path.DirectorySeparatorChar;
+            if (Path.GetFullPath(file.Path).StartsWith(historyRoot, StringComparison.OrdinalIgnoreCase))
+            { ExportButton.Content = "请选择记录目录外的位置"; return; }
+            using var transaction = await file.OpenTransactedWriteAsync();
+            using var output = transaction.Stream.AsStreamForWrite();
+            output.SetLength(0);
+            input.Position = 0;
+            await input.CopyToAsync(output);
+            await output.FlushAsync();
+            await transaction.CommitAsync();
+            ExportButton.Content = "已导出";
+        }
+        catch (Exception ex) { ExportButton.Content = "导出失败"; Log.Warn("导出本次日志：" + ex.GetType().Name); }
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
@@ -197,7 +260,7 @@ public sealed partial class LaunchErrorWindow : Window
         -1073740940 => "0xC0000374 堆损坏",
         -1073741571 => "0xC00000FD 栈溢出",
         -1073741515 => "0xC0000135 缺少 DLL",
-        -1 => "进程被强制结束",
+        -1 => "0xFFFFFFFF",
         1 => "一般错误",
         _ => $"0x{code:X}"
     };

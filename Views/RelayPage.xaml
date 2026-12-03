@@ -38,10 +38,9 @@
                             x:Name="CardHost"
                             ContentPadding="6,4,6,4"
                             Margin="0,28,0,0"
-                            ItemMinWidth="232"
+                            UseFixedCardSize="True"
                             MaxColumns="3"
-                            Spacing="8"
-                            PointerExited="CardHost_PointerExited">
+                            Spacing="8">
 
                             <controls:FeatureCard
                                 x:Name="HostCard"
@@ -94,9 +93,9 @@
 
                         <!-- 网络状态（小字，不抢卡片位置） -->
                         <controls:AdaptiveWrapPanel Background="Transparent" Margin="2,16,0,0" Spacing="12">
-                            <TextBlock x:Name="NatText" Style="{StaticResource CardStatusTextStyle}" Text="网络检测中…" TextWrapping="Wrap" VerticalAlignment="Center" />
+                            <TextBlock x:Name="NatText" Style="{StaticResource CardStatusTextStyle}" Text="尚未检测网络" TextWrapping="Wrap" VerticalAlignment="Center" />
                             <TextBlock x:Name="PublicAddrText" Style="{StaticResource CardStatusTextStyle}" Text="" TextWrapping="Wrap" VerticalAlignment="Center" />
-                            <Button x:Name="RedetectButton" Click="Redetect_Click" Content="重新检测" MinHeight="32" FontSize="12" VerticalAlignment="Center" />
+                            <Button x:Name="RedetectButton" Click="Redetect_Click" Content="检测网络" MinHeight="32" FontSize="12" VerticalAlignment="Center" />
                         </controls:AdaptiveWrapPanel>
 
                     </StackPanel>
@@ -116,6 +115,7 @@
                                 <TextBlock x:Name="CreateRoomTip" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                 <TextBlock x:Name="CreateAccountHint" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap"
                                            Text="创建房间需要先在左下角登录 XML 账号。" Visibility="Collapsed" />
+                                <ComboBox x:Name="HostGame" Header="已运行的游戏" HorizontalAlignment="Stretch" />
                                 <TextBox x:Name="HostWorldName" Header="世界名称（可留空）" MaxLength="32"
                                          PlaceholderText="例如：和朋友开荒" />
                                 <TextBox x:Name="HostPortBox" Header="要被映射的端口" MaxLength="5" Width="170"
@@ -170,10 +170,9 @@
                             x:Name="LobbyList"
                             ContentPadding="6,4,6,4"
                             Margin="0,22,0,0"
-                            ItemMinWidth="300"
+                            UseFixedCardSize="True"
                             MaxColumns="3"
-                            Spacing="8"
-                            PointerExited="LobbyCards_PointerExited" />
+                            Spacing="8" />
                     </StackPanel>
                 </Grid>
             </Grid>

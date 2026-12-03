@@ -1,249 +1,208 @@
-using System;
-using System.Linq;
+using LinxLauncher.Controls;
+using LinxLauncher.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Navigation;
-using LinxLauncher.Controls;
-using LinxLauncher.Models;
-using LinxLauncher.Services;
 
 namespace LinxLauncher.Views;
 
 public sealed partial class OverviewPage : Page
 {
-    private FeatureCard[] _cards = Array.Empty<FeatureCard>();
+    private int _load, _skinLoad;
+    private bool _visible, _busy;
+    private bool _wideLayout;
+    private GameIdentity? _role;
+    private IReadOnlyList<InstanceTarget> _installed = [];
+    private SessionRecord? _resume, _live;
+    private LaunchDestination? _destination;
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(5) };
+    private List<SessionRecord> _records = [];
+    private Control? _returnFocus;
+    private bool _restoreOnReturn;
 
     public OverviewPage()
     {
         InitializeComponent();
-        CardHost.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(CardHost_PointerMoved), true);
-        _cards = new[] { VersionCard, LoaderCard, SpeedCard, InstalledCard, JavaCard, TaskCard };
+        InitializeSkinPreview();
+        _timer.Tick += async (_, _) =>
+        {
+            var active = _records.Where(r => !r.Terminal).ToArray();
+            int epoch = _load;
+            if (active.Length == 0) return;
+            try
+            {
+                var updates = await Task.Run(() => active.Select(r => SessionHistory.Read(r.SessionId)).OfType<SessionRecord>().ToArray());
+                if (_visible && epoch == _load) { foreach (var r in updates) _records[_records.FindIndex(x => x.SessionId == r.SessionId)] = r; Render(); }
+            }
+            catch (Exception ex) { if (_visible && epoch == _load) ShowAttempt(ex.Message); }
+        };
     }
-
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
-        base.OnNavigatedTo(e);
-        Refresh();
+        base.OnNavigatedTo(e); _visible = true; AppState.Init();
+        AccountService.Store.Changed += Changed; WardrobeService.DisplayChanged += SkinChanged;
+        AppState.InstalledChanged += Changed;
+        _restoreOnReturn = e.NavigationMode == NavigationMode.Back;
+        Refresh(true); _timer.Start();
     }
-
-    public void Refresh()
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
-        AppState.Init();
-        AppState.RefreshInstalled();
-
-        var cur = AppState.Current;
-
-        // ---- 当前版本 ----
-        VersionCard.Header = "当前版本";
-        if (cur is null)
+        _visible = false; ++_load; _timer.Stop();
+        DetachSkinPreview();
+        InvalidateSkin();
+        AccountService.Store.Changed -= Changed; WardrobeService.DisplayChanged -= SkinChanged;
+        AppState.InstalledChanged -= Changed; base.OnNavigatedFrom(e);
+    }
+    private void Changed() => DispatcherQueue.TryEnqueue(() => { if (_visible) Refresh(); });
+    private void SkinChanged(string id) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (_visible && _role?.AccountId == id)
         {
-            VersionCard.Status = "还没有安装任何版本。前往版本库下载一个即可开始。";
+            InvalidateSkin();
+            UpdateSkinPreview();
         }
-        else
-        {
-            VersionCard.Status = cur.IsComplete
-                ? $"{cur.Id} · {cur.DisplayKind} · 可以直接启动。"
-                : $"{cur.Id} · 安装未完成，启动可能失败。";
-        }
-
-        // ---- 模组加载器 ----
-        var loaders = AppState.Installed
-            .Where(v => v.DisplayKind is not "原版")
-            .Select(v => v.DisplayKind)
-            .Distinct()
-            .ToList();
-
-        LoaderCard.Header = "模组加载器";
-        LoaderCard.Status = loaders.Count == 0
-            ? "支持 Forge、Fabric、NeoForge 与 Quilt，可在版本库里叠加安装。"
-            : $"已安装 {string.Join(" / ", loaders)}，共 {AppState.Installed.Count(v => v.DisplayKind != "原版")} 个实例。";
-
-        // ---- 下载加速 ----
-        SpeedCard.Header = "下载加速";
-        SpeedCard.Status = Endpoints.UseMirror
-            ? "BMCLAPI 国内镜像已启用，客户端、依赖库与资源文件都走镜像。"
-            : "当前直连 Mojang 官方源，国内可能较慢。建议打开镜像。";
-
-        // ---- 已安装版本 ----
-        var totalBytes = AppState.Installed.Sum(v => v.SizeBytes);
-        InstalledCard.Header = "已安装版本";
-        InstalledCard.Status = AppState.Installed.Count == 0
-            ? "本机还没有版本，磁盘占用为 0。"
-            : $"共 {AppState.Installed.Count} 个版本，占用 {GameInstaller.FormatSize(totalBytes)}。";
-
-        // ---- Java ----
-        var javas = JavaService.Detect();
-        JavaCard.Header = "Java 运行时";
-        JavaCard.Status = javas.Count == 0
-            ? "未检测到 Java 运行时。安装 Forge 与启动游戏都需要它。"
-            : $"检测到 {javas.Count} 个运行时，最高 Java {javas.Max(j => j.Major)}（{javas[0].Arch}）。";
-
-        // ---- 下载任务 ----
-        var active = AppState.Downloads.Active;
-        TaskCard.Header = "下载任务";
-        TaskCard.Status = active is null
-            ? "当前没有进行中的任务，历史记录保留在下载页。"
-            : $"正在下载 {active.Title}，已完成 {active.PercentText}。";
-    }
-
-    private void CardHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    });
+    public void Refresh() => Refresh(false);
+    private async void Refresh(bool reloadSkin)
     {
-        CardHost.Padding = e.NewSize.Width < 640
-            ? new Thickness(16, 20, 16, 24)
-            : new Thickness(32, 28, 32, 24);
-    }
-
-    // ================= Reveal 驱动 =================
-    private void CardHost_PointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        foreach (var card in _cards)
+        int epoch = ++_load; var role = AccountService.CaptureCurrent(); bool changed = role != _role; _role = role;
+        Wardrobe.Content = role == null ? "选择角色" : "打开衣柜";
+        if (changed || reloadSkin) InvalidateSkin();
+        UpdateSkinPreview();
+        _records = []; _live = _resume = null; _destination = null; Play.IsEnabled = StartGame.IsEnabled = false;
+        ResumePanel.Visibility = Visibility.Collapsed;
+        ShowAttempt(null);
+        History.Status = "";
+        try
         {
-            var p = e.GetCurrentPoint(card);
-            card.UpdateReveal(p.Position.X, p.Position.Y);
-        }
-    }
-
-    private void CardHost_PointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        foreach (var card in _cards) card.ResetReveal();
-    }
-
-    // ================= 按钮 =================
-    private async void Play_Click(object sender, RoutedEventArgs e)
-    {
-        var cur = AppState.Current;
-        if (cur is null)
-        {
-            MainWindow.Instance?.NavigateTo("versions");
-            return;
-        }
-
-        // 细节都在 GameSession 里：进度窗口 → 等游戏窗口 → 缩到托盘 → 盯进程 → 异常退出弹报错窗口
-        await StartVersionAsync(cur.Id);
-    }
-
-    /// <summary>
-    /// 「选择版本」：在当前版本卡片上弹出一个小浮窗，列出所有已安装实例，
-    /// 点哪个就切到哪个并直接启动（和启动器里选版本再开游戏的动线一致）。
-    /// </summary>
-    private void VersionPick_Click(object sender, RoutedEventArgs e)
-    {
-        AppState.Init();
-
-        // 每次打开都重新扫一遍 versions 目录：
-        // 刚装完的 Fabric / Forge 实例是独立目录，别因为内存里的列表是旧的而看不到
-        AppState.RefreshInstalled();
-
-        // 直接用磁盘扫描结果，不依赖内存里的集合（避免任何缓存导致的"少一个版本"）
-        var installed = AppState.Versions.ScanInstalled();
-        Log.Info($"版本选择器：扫描到 {installed.Count} 个 → " + string.Join(", ", installed.Select(v => v.Id)));
-
-        if (installed.Count == 0)
-        {
-            MainWindow.Instance?.NavigateTo("versions");
-            return;
-        }
-
-        var flyout = new Flyout { Placement = FlyoutPlacementMode.Top };
-        var panel = new StackPanel { Spacing = 2, MinWidth = 232 };
-
-        panel.Children.Add(new TextBlock
-        {
-            Text = "选择要启动的版本",
-            FontSize = 12,
-            Margin = new Thickness(10, 6, 10, 6),
-            Foreground = ThemeService.Brush("SecondaryTextBrush")
-        });
-
-        foreach (var v in installed)
-        {
-            var row = new Button
+            var data = await Task.Run(() => (Instances: AppState.Instances.List(), Records: role == null ? new List<SessionRecord>() : SessionHistory.Recent(role.AccountId).ToList()));
+            if (!_visible || epoch != _load) return;
+            _installed = data.Instances; _records = data.Records; Render(); Play.IsEnabled = StartGame.IsEnabled = true;
+            if (_restoreOnReturn && _returnFocus is { } source)
             {
-                Padding = new Thickness(10, 7, 10, 7),
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Left,
-                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-                BorderThickness = new Thickness(0),
-                CornerRadius = new CornerRadius(4)
-            };
+                _restoreOnReturn = false;
+                DispatcherQueue.TryEnqueue(() => { if (_visible && epoch == _load) FocusAction(source, FocusState.Programmatic); });
+            }
+        }
+        catch (Exception ex) { if (epoch == _load) ShowAttempt(ex.Message); }
+    }
+    private void ShowAttempt(string? text)
+    {
+        LastAttempt.Text = text ?? "";
+        LastAttempt.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+    }
+    private void Render()
+    {
+        var runs = _records.Where(r => r.JavaCreatedUtc.HasValue && r.Target != null).OrderByDescending(r => r.JavaCreatedUtc).ToList();
+        _live = runs.FirstOrDefault(PlayHistoryService.IsRunning);
+        (_resume, _destination) = PlayHistoryService.Resume(runs);
+        if (_live != null) _resume = _live;
+        var installed = _installed.FirstOrDefault(t => t.InstanceId == _resume?.Target?.InstanceId);
+        bool unavailable = _resume != null && (installed == null || installed.GameRoot.Status != RootStatus.Available || installed.VersionRoot.Status != RootStatus.Available);
+        bool canResume = _resume != null && !unavailable && (_destination != null || _resume.ExitCode == 0);
+        ResumePanel.Visibility = _live != null || canResume ? Visibility.Visible : Visibility.Collapsed;
+        Change.Visibility = _live == null && canResume && AccountService.Store.Accounts.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        Play.Content = _live != null ? "返回游戏" : "继续游玩";
+        ResumeText.Text = _resume?.Target is { } target ? $"{target.DisplayName} · {_role?.Name}" + (_live == null && _destination != null ? $" · {_destination.Value}" : "") : "";
+        var latest = _records.FirstOrDefault();
+        ShowAttempt(latest == null ? null : (unavailable ? "原实例已移除或目录失联。 " : "") + $"上次尝试 · {latest.VersionId} · {latest.Stage}" + (latest.ObservationInterrupted ? " · 部分时段未知" : ""));
+        StartGame.Status = _installed.Count == 0 ? "安装第一个游戏实例。" : "选择游戏实例和角色，再启动游戏。";
+        if (_records.Count > 0)
+        {
+            var summary = PlayHistoryService.Summarize(_records, new(_role?.AccountId));
+            History.Status = $"{summary.ActiveDays} 个活跃日 · {PlayHistoryService.Elapsed(summary.Duration)}";
+        }
+    }
+    private void Layout_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        const double cardWidth = 242, gutter = 16;
+        double minSideWidth = 224 * new Windows.UI.ViewManagement.UISettings().TextScaleFactor;
+        double width = Math.Max(0, e.NewSize.Width - Layout.Padding.Left - Layout.Padding.Right);
+        double twoCards = 2 * cardWidth + Cards.Spacing;
+        double threeCards = twoCards + Cards.Spacing + cardWidth;
+        bool wide = width >= twoCards + gutter + minSideWidth;
+        double mainWidth = width >= threeCards + gutter + minSideWidth ? threeCards : twoCards;
 
-            var isCurrent = v.Id == AppState.SelectedVersion;
-            row.Content = new StackPanel
+        var star = new GridLength(1, GridUnitType.Star);
+        MainColumn.Width = wide ? new GridLength(mainWidth) : star;
+        SideColumn.Width = wide ? star : GridLength.Auto;
+        Body.ColumnSpacing = wide ? gutter : 0;
+        Grid.SetColumn(Side, wide ? 1 : 0);
+        Grid.SetRow(Side, wide ? 0 : 1);
+        Side.Margin = new Thickness(0, wide ? 8 : 24, 0, 0);
+        Profile.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
+        QuickLinks.Margin = new Thickness(0, wide ? 24 : 0, 0, 0);
+        _wideLayout = wide;
+        UpdateSkinPreview();
+    }
+
+    private static Control GetActionSource(object sender, RoutedEventArgs e) => sender is FeatureCard card
+        ? e.OriginalSource as Button ?? FocusManager.FindFirstFocusableElement(card) as Control ?? card
+        : (Control)sender;
+
+    private void FocusAction(Control source, FocusState state)
+    {
+        if ((source == Play || source == Change) && ResumePanel.Visibility == Visibility.Collapsed)
+            source = FocusManager.FindFirstFocusableElement(StartGame) as Control ?? StartGame;
+        if (source == Change && Change.Visibility == Visibility.Collapsed) source = Play;
+        source.Focus(state);
+    }
+
+    private async void Play_Click(object sender, RoutedEventArgs e) => await StartAsync((Control)sender, true);
+    private async void SelectVersion_Click(object sender, RoutedEventArgs e) => await StartAsync(GetActionSource(sender, e), resume: false);
+    private async void ChangeRole_Click(object sender, RoutedEventArgs e) => await StartAsync((Control)sender, true, true);
+    private async Task StartAsync(Control source, bool resume, bool changeRole = false)
+    {
+        if (_busy) return; _busy = true;
+        _returnFocus = source;
+        bool refresh = true;
+        try
+        {
+            if (resume && _live != null) { if (!GameSession.ReturnToGame(_live.SessionId)) { ShowAttempt("当前无法激活游戏窗口。"); GameSession.ShowDetails(_live.SessionId); } return; }
+            var previous = resume ? _resume : null;
+            if (previous?.Target is { } old && !_installed.Any(t => t.InstanceId == old.InstanceId && t.GameRoot.Status == RootStatus.Available && t.VersionRoot.Status == RootStatus.Available))
+            { MainWindow.Instance?.NavigateTo("history", new PlayingRoute("overview", _role?.AccountId, old.InstanceId, previous.SessionId)); return; }
+            if (_installed.Count == 0) { MainWindow.Instance?.NavigateTo("versions", "first-install"); return; }
+            InstanceTarget target; GameIdentity identity;
+            var destination = resume && previous != null ? _destination : null;
+            if (!changeRole && previous?.Target != null && _role != null)
+            { target = AppState.Instances.Capture(previous.Target.InstanceId); identity = _role; }
+            else
             {
-                Children =
+                var choice = await PlayingLaunchPicker.ChooseAsync(XamlRoot, changeRole ? "仅本次换角色" : "启动游戏",
+                    destination?.Value, previous?.Target?.InstanceId, _role?.AccountId, fixedInstance: changeRole);
+                if (choice == null || !_visible)
                 {
-                    new TextBlock
-                    {
-                        Text = isCurrent ? v.Id + "  ·  当前" : v.Id,
-                        FontSize = 13,
-                        Foreground = ThemeService.Brush(isCurrent ? "PrimaryTextBrush" : "TertiaryTextBrush")
-                    },
-                    new TextBlock
-                    {
-                        Text = v.Subtitle,
-                        FontSize = 11.5,
-                        Foreground = ThemeService.Brush("SecondaryTextBrush")
-                    }
+                    refresh = false;
+                    if (_visible) FocusAction(source, FocusState.Programmatic);
+                    return;
                 }
-            };
-
-            row.Click += async (_, _) =>
+                (target, identity) = choice.Value;
+            }
+            if (destination?.Kind == LaunchDestinationKind.World)
             {
-                flyout.Hide();
-                await StartVersionAsync(v.Id);
-            };
-
-            panel.Children.Add(row);
+                destination = await Task.Run(() => PlayHistoryService.ResolveWorld(target, destination));
+                if (!_visible) return;
+                using var pin = RootAccess.PinChild(target.GameRoot, Path.Combine("saves", destination.Value));
+                if (WorldRestoreService.Identify(new(target.GameRoot, [target]), destination.Value).WorldId != Guid.Parse(destination.Id))
+                    throw new IOException("世界在确认后发生变化，请重新选择世界。");
+                await GameSession.StartAsync(target, identity, XamlRoot, destination);
+                return;
+            }
+            await GameSession.StartAsync(target, identity, XamlRoot, destination);
         }
-
-        panel.Children.Add(new Border
-        {
-            Height = 1,
-            Margin = new Thickness(6, 6, 6, 6),
-            Background = ThemeService.Brush("DividerBrush")
-        });
-
-        var manage = new HyperlinkButton { Content = "管理版本…", FontSize = 12.5 };
-        manage.Click += (_, _) =>
-        {
-            flyout.Hide();
-            MainWindow.Instance?.NavigateTo("versions");
-        };
-        panel.Children.Add(manage);
-
-        // 浮窗默认不滚动，版本一多就会超出可用高度被裁掉（看起来像"少了一个版本"），
-        // 所以内容套一层 ScrollViewer 并限制最大高度。
-        flyout.Content = new ScrollViewer
-        {
-            Content = panel,
-            MaxHeight = 420,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollMode = ScrollMode.Auto
-        };
-
-        flyout.Opened += (_, _) => FontService.Apply(panel);
-        flyout.ShowAt((FrameworkElement)sender);
+        catch (Exception ex) { MainWindow.Instance?.Toast(ex.Message); }
+        finally { _busy = false; if (refresh && _visible) Refresh(); }
     }
-
-    /// <summary>切到某个版本并启动它。</summary>
-    private async Task StartVersionAsync(string versionId)
+    private void Route_Click(object sender, RoutedEventArgs e)
     {
-        AppState.SelectedVersion = versionId;
-        AppState.Settings.LastVersionId = versionId;
-        SettingsService.Save();
-        Refresh();
-
-        await GameSession.StartAsync(versionId, XamlRoot);
+        var source = (Control)sender;
+        _returnFocus = GetActionSource(sender, e);
+        if (source is FeatureCard) FocusAction(_returnFocus, FocusState.Programmatic);
+        string tag = (string)source.Tag;
+        MainWindow.Instance?.NavigateTo(tag, tag == "history" ? new PlayingRoute("overview", _role?.AccountId) : null);
     }
-
-    private void GoVersions_Click(object sender, RoutedEventArgs e) => MainWindow.Instance?.NavigateTo("versions");
-
-    private void GoInstalled_Click(object sender, RoutedEventArgs e) => MainWindow.Instance?.NavigateTo("versions", "installed");
-
-    private void GoSettings_Click(object sender, RoutedEventArgs e) => MainWindow.Instance?.NavigateTo("settings");
-
-    private void GoDownloads_Click(object sender, RoutedEventArgs e) => MainWindow.Instance?.NavigateTo("downloads");
+    private void Wardrobe_Click(object sender, RoutedEventArgs e)
+    { _returnFocus = (Control)sender; MainWindow.Instance?.NavigateTo(_role == null ? "accounts" : "skins", _role?.AccountId); }
 }

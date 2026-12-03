@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
@@ -17,6 +17,8 @@ public sealed class DeviceCodeInfo
     public string DeviceCode { get; init; } = "";
     public string VerificationUri { get; init; } = "https://www.microsoft.com/link";
     public int Interval { get; init; } = 5;
+    public DateTimeOffset IssuedAt { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset Deadline => IssuedAt.AddSeconds(ExpiresIn);
     public int ExpiresIn { get; init; } = 900;
 }
 
@@ -27,6 +29,7 @@ public sealed class MsAccount
     public string Uuid { get; set; } = "";
     public string AccessToken { get; set; } = "";
     public string RefreshToken { get; set; } = "";
+    public string? Xuid { get; set; }
     public DateTime ExpiresAt { get; set; }
 
     /// <summary>角色档案里 skins[0].url（Mojang 的皮肤纹理地址），没设置皮肤时为空。</summary>
@@ -35,7 +38,7 @@ public sealed class MsAccount
     /// <summary>"classic" 或 "slim"。</summary>
     public string? SkinVariant { get; set; }
 
-    public bool IsUsable => !string.IsNullOrEmpty(AccessToken) && ExpiresAt > DateTime.Now.AddMinutes(2);
+    public bool IsUsable => !string.IsNullOrWhiteSpace(AccessToken) && AccessToken != "0" && ExpiresAt > DateTime.Now.AddMinutes(2);
 }
 
 /// <summary>
@@ -45,7 +48,7 @@ public sealed class MsAccount
 /// </summary>
 public static class MsAuthService
 {
-    private const string ClientId = "00000000402b5328";
+    public const string ClientId = "00000000402b5328";
     private const string Scope = "XboxLive.signin offline_access";
 
     private const string DeviceCodeUrl = "https://login.live.com/oauth20_connect.srf";
@@ -55,7 +58,13 @@ public static class MsAuthService
 
     // ================= 1. 设备码 =================
 
-    public static async Task<DeviceCodeInfo> StartDeviceCodeAsync(CancellationToken ct)
+    public static Task<DeviceCodeInfo> StartDeviceCodeAsync(CancellationToken ct)
+    {
+        AccountService.BeginLegacyLogin(ct);
+        return RequestDeviceCodeAsync(ct);
+    }
+
+    internal static async Task<DeviceCodeInfo> RequestDeviceCodeAsync(CancellationToken ct)
     {
         using var body = new FormUrlEncodedContent(new Dictionary<string, string>
         {
@@ -64,6 +73,7 @@ public static class MsAuthService
             ["response_type"] = "device_code"
         });
 
+        var issuedAt = DateTimeOffset.UtcNow;
         using var resp = await Client.PostAsync(DeviceCodeUrl, body, ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
 
@@ -73,13 +83,18 @@ public static class MsAuthService
         using var doc = JsonDocument.Parse(text);
         var root = doc.RootElement;
 
+        if (!root.TryGetProperty("user_code", out var userCode) || string.IsNullOrWhiteSpace(userCode.GetString()) ||
+            !root.TryGetProperty("device_code", out var deviceCode) || string.IsNullOrWhiteSpace(deviceCode.GetString()) ||
+            !ReadSeconds(root, "expires_in", out var expires) || expires <= 0)
+            throw new IOException("设备码响应缺少有效的代码或到期时间，请重试。");
+        var verification = root.TryGetProperty("verification_uri", out var link) || root.TryGetProperty("verification_url", out link)
+            ? link.GetString() : null;
         return new DeviceCodeInfo
         {
-            UserCode = root.TryGetProperty("user_code", out var uc) ? uc.GetString() ?? "" : "",
-            DeviceCode = root.TryGetProperty("device_code", out var dc) ? dc.GetString() ?? "" : "",
-            VerificationUri = root.TryGetProperty("verification_uri", out var vu) ? vu.GetString() ?? "https://www.microsoft.com/link" : "https://www.microsoft.com/link",
-            Interval = root.TryGetProperty("interval", out var iv) && iv.TryGetInt32(out var i) ? Math.Max(3, i) : 5,
-            ExpiresIn = root.TryGetProperty("expires_in", out var ei) && ei.TryGetInt32(out var e) ? e : 900
+            UserCode = userCode.GetString()!, DeviceCode = deviceCode.GetString()!,
+            VerificationUri = verification ?? "https://www.microsoft.com/link",
+            Interval = ReadSeconds(root, "interval", out var seconds) ? Math.Max(1, seconds) : 5,
+            IssuedAt = issuedAt, ExpiresIn = expires
         };
     }
 
@@ -88,13 +103,16 @@ public static class MsAuthService
     public static async Task<(string accessToken, string refreshToken)> PollDeviceCodeAsync(
         DeviceCodeInfo info, IProgress<string>? progress, CancellationToken ct)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(info.ExpiresIn);
+        var deadline = info.Deadline;
         int interval = info.Interval;
 
-        while (DateTime.UtcNow < deadline)
+        while (DateTimeOffset.UtcNow < deadline)
         {
             ct.ThrowIfCancellationRequested();
-            await Task.Delay(TimeSpan.FromSeconds(interval), ct);
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero) break;
+            await Task.Delay(TimeSpan.FromSeconds(Math.Min(interval, remaining.TotalSeconds)), ct);
+            if (DateTimeOffset.UtcNow >= deadline) break;
 
             using var body = new FormUrlEncodedContent(new Dictionary<string, string>
             {
@@ -106,6 +124,7 @@ public static class MsAuthService
             using var resp = await Client.PostAsync(TokenUrl, body, ct);
             var text = await resp.Content.ReadAsStringAsync(ct);
 
+            if (DateTimeOffset.UtcNow >= deadline) break;
             if (resp.IsSuccessStatusCode)
             {
                 using var doc = JsonDocument.Parse(text);
@@ -129,7 +148,7 @@ public static class MsAuthService
                 continue;
             }
 
-            if (text.Contains("authorization_declined", StringComparison.OrdinalIgnoreCase))
+            if (text.Contains("authorization_declined", StringComparison.OrdinalIgnoreCase) || text.Contains("access_denied", StringComparison.OrdinalIgnoreCase))
                 throw new OperationCanceledException("你在网页上取消了登录。");
 
             if (text.Contains("expired_token", StringComparison.OrdinalIgnoreCase) ||
@@ -161,7 +180,7 @@ public static class MsAuthService
             ["TokenType"] = "JWT"
         };
 
-        var (xblToken, uhs) = await PostXboxAsync("https://user.auth.xboxlive.com/user/authenticate", xblBody, ct,
+        var (xblToken, uhs, _) = await PostXboxAsync("https://user.auth.xboxlive.com/user/authenticate", xblBody, ct,
             "Xbox Live 登录失败");
 
         // --- XSTS 授权 ---
@@ -176,7 +195,7 @@ public static class MsAuthService
             ["TokenType"] = "JWT"
         };
 
-        var (xstsToken, _) = await PostXboxAsync("https://xsts.auth.xboxlive.com/xsts/authorize", xstsBody, ct,
+        var (xstsToken, _, xuid) = await PostXboxAsync("https://xsts.auth.xboxlive.com/xsts/authorize", xstsBody, ct,
             "Xbox 授权失败");
 
         // --- Minecraft 服务令牌 ---
@@ -190,7 +209,8 @@ public static class MsAuthService
             using var doc = JsonDocument.Parse(text);
             var root = doc.RootElement;
             var mcToken = root.TryGetProperty("access_token", out var t) ? t.GetString() ?? "" : "";
-            var expiresIn = root.TryGetProperty("expires_in", out var e) && e.TryGetInt32(out var seconds) ? seconds : 86400;
+            var expiresIn = ReadSeconds(root, "expires_in", out var seconds) ? seconds : 0;
+            var expiresAt = DateTime.Now.AddSeconds(expiresIn);
 
             // --- 角色档案 ---
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.minecraftservices.com/minecraft/profile");
@@ -222,7 +242,8 @@ public static class MsAuthService
                 Uuid = uuid,
                 AccessToken = mcToken,
                 RefreshToken = refreshToken,
-                ExpiresAt = DateTime.Now.AddSeconds(Math.Max(300, expiresIn - 60)),
+                ExpiresAt = expiresAt,
+                Xuid = xuid,
                 SkinUrl = skins.url,
                 SkinVariant = skins.variant
             };
@@ -319,7 +340,7 @@ public static class MsAuthService
 
         if (!resp.IsSuccessStatusCode)
         {
-            Log.Warn("上传皮肤失败：" + Explain(text));
+            Log.Warn("上传皮肤失败，HTTP " + (int)resp.StatusCode);
             return false;
         }
 
@@ -343,7 +364,7 @@ public static class MsAuthService
         var text = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
         {
-            Log.Warn("刷新正版令牌失败：" + Explain(text));
+            Log.Warn("刷新正版令牌失败，HTTP " + (int)resp.StatusCode);
             return null;
         }
 
@@ -359,7 +380,7 @@ public static class MsAuthService
 
     // ================= 工具 =================
 
-    private static async Task<(string token, string uhs)> PostXboxAsync(string url, JsonObject payload, CancellationToken ct, string failText)
+    private static async Task<(string token, string uhs, string? xuid)> PostXboxAsync(string url, JsonObject payload, CancellationToken ct, string failText)
     {
         using var body = JsonContent(payload);
         using var resp = await Client.PostAsync(url, body, ct);
@@ -373,6 +394,7 @@ public static class MsAuthService
 
         var token = root.TryGetProperty("Token", out var t) ? t.GetString() ?? "" : "";
         var uhs = "";
+        string? xuid = null;
 
         if (root.TryGetProperty("DisplayClaims", out var claims) &&
             claims.TryGetProperty("xui", out var xui) &&
@@ -381,12 +403,20 @@ public static class MsAuthService
             xui[0].TryGetProperty("uhs", out var uhsEl))
         {
             uhs = uhsEl.GetString() ?? "";
+            if (xui[0].TryGetProperty("xid", out var xid) && xid.ValueKind == JsonValueKind.String) xuid = xid.GetString();
         }
 
         if (string.IsNullOrEmpty(token))
             throw new IOException(failText + "：服务器没有返回令牌");
 
-        return (token, uhs);
+        return (token, uhs, xuid);
+    }
+
+    private static bool ReadSeconds(JsonElement root, string key, out int seconds)
+    {
+        seconds = 0;
+        return root.TryGetProperty(key, out var value) && (value.ValueKind == JsonValueKind.Number
+            ? value.TryGetInt32(out seconds) : value.ValueKind == JsonValueKind.String && int.TryParse(value.GetString(), out seconds));
     }
 
     private static StringContent JsonContent(JsonObject payload) =>
@@ -412,20 +442,8 @@ public static class MsAuthService
 
     private static string Explain(string text)
     {
-        try
-        {
-            using var doc = JsonDocument.Parse(text);
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("error_description", out var d) && d.GetString() is { Length: > 0 } desc)
-                return desc.Split('\n')[0];
-            if (root.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String)
-                return e.GetString() ?? text;
-            if (root.TryGetProperty("Message", out var m) && m.GetString() is { Length: > 0 } msg)
-                return msg;
-        }
-        catch { }
-
-        return text.Length > 200 ? text[..200] : text;
+        return text.Contains("invalid_grant", StringComparison.OrdinalIgnoreCase)
+            ? "授权已失效，请重新登录。"
+            : "服务端未能完成验证，请稍后重试。";
     }
 }

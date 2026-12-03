@@ -12,25 +12,25 @@
     Background="Transparent"
     mc:Ignorable="d">
 
-    <!-- 整页都能接 .jar：之前 AllowDrop 只挂在 Mod 面板上，
-         而那个面板默认是 Collapsed，往页面别处拖一律没反应 -->
+
     <Grid x:Name="PageLayout"
           SizeChanged="PageLayout_SizeChanged"
           AllowDrop="True"
           DragOver="Mods_DragOver"
           Drop="Mods_Drop">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- 固定标题区位于 Frame 外，只有内容行参与子页面转场。 -->
-        <Grid x:Name="PageHeader" Style="{StaticResource PageContentStyle}" Padding="32,28,32,0">
+        <!-- 标题跨越两栏，列表与详情共享下方空间。 -->
+        <Grid x:Name="PageHeader" Grid.ColumnSpan="2" Style="{StaticResource PageContentStyle}" Padding="32,16,32,0" ColumnSpacing="8">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <controls:PageBreadcrumb x:Name="VersionBreadcrumb" CurrentTitle="版本列表"
+            <controls:PageBreadcrumb x:Name="VersionBreadcrumb" CurrentTitle="版本库"
                                      ParentClicked="Back_Click" />
             <Button x:Name="ImportPackButton" Grid.Column="1" Content="导入整合包"
                     Click="ImportPack_Click" AutomationProperties.Name="导入 Modrinth 整合包"
@@ -47,28 +47,24 @@
             </Grid.RowDefinitions>
 
             <Grid x:Name="ListHeader" Grid.Row="0" Style="{StaticResource PageContentStyle}" Padding="32,0,32,0"
-                  ColumnSpacing="24" RowSpacing="16" SizeChanged="ListHeader_SizeChanged">
+                  SizeChanged="ListHeader_SizeChanged">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <StackPanel x:Name="ListHeading">
-                    <TextBlock
-                        Style="{StaticResource PageSubtitleTextStyle}"
-                        Text="挑一个版本，进去再选模组加载器。全部走国内镜像下载。"
-                        TextWrapping="Wrap" />
-                    <TextBlock x:Name="InstalledModeHint" Margin="0,8,0,0"
-                               Style="{StaticResource CaptionTextStyle}"
-                               Text="正在显示本地已安装实例；选择筛选项可浏览在线版本。"
-                               TextWrapping="Wrap" Visibility="Collapsed" />
+                    <ComboBox x:Name="ModeBox" AutomationProperties.Name="版本列表范围" HorizontalAlignment="Stretch" SelectionChanged="Mode_Changed">
+                        <ComboBoxItem Content="获取版本"/><ComboBoxItem Content="已安装实例"/>
+                    </ComboBox>
+                    <Button x:Name="ResumeDraft" Click="ResumeDraft_Click" Visibility="Collapsed" Margin="0,6,0,0"/>
                 </StackPanel>
 
                 <Grid x:Name="ListTools" Grid.Column="1"
-                    VerticalAlignment="Bottom"
+                    VerticalAlignment="Top"
                     ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -92,13 +88,15 @@
                 </Grid>
             </Grid>
 
-            <Grid Grid.Row="1" Margin="0,20,0,0">
+            <Grid Grid.Row="1" Margin="0,8,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <controls:PersistentScrollBar Grid.Column="1" Target="{x:Bind VersionList}"/>
                 <ListView
-                    x:Name="VersionList"
+                    x:Name="VersionList" ScrollViewer.VerticalScrollBarVisibility="Hidden"
                     Padding="32,0,32,24"
                     IsItemClickEnabled="True"
                     ItemClick="Version_ItemClick"
-                    SelectionMode="None">
+                    SelectionMode="Single">
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem">
                             <Setter Property="MaxWidth" Value="1136" />
@@ -187,8 +185,7 @@
                               FontSize="28" Foreground="{ThemeResource SecondaryTextBrush}" />
                     <TextBlock x:Name="EmptyText" Style="{StaticResource BodyTextStyle}"
                                TextAlignment="Center" TextWrapping="Wrap" />
-                    <TextBlock Style="{StaticResource CaptionTextStyle}" Text="试试其他版本类型或搜索关键词。"
-                               TextAlignment="Center" TextWrapping="Wrap" />
+
                 </StackPanel>
 
                 <StackPanel
@@ -214,311 +211,251 @@
         <!-- ================================================================
              视图二：详情 —— 版本信息 + 模组加载器九宫格
              ================================================================ -->
-        <Grid x:Name="DetailHost" Grid.Row="1" Margin="0,12,0,0" Visibility="Collapsed">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-            </Grid.RowDefinitions>
+        <Grid x:Name="DetailViewport" Grid.Row="1" Grid.Column="1" Margin="0,12,0,0" Width="0"
+              SizeChanged="DetailViewport_SizeChanged" Visibility="Collapsed">
+            <Grid.Clip><RectangleGeometry x:Name="ViewportClip" /></Grid.Clip>
+            <Grid x:Name="DetailHost" HorizontalAlignment="Left">
+                <Grid.RenderTransform>
+                    <TranslateTransform x:Name="DetailOffset" />
+                </Grid.RenderTransform>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
 
-            <!-- 版本元数据随详情内容转场，面包屑固定在上方。 -->
-            <Grid x:Name="DetailMetadata" Grid.Row="0" Style="{StaticResource PageContentStyle}" Padding="32,0,32,0">
-                <Grid ColumnSpacing="12">
+                <!-- 版本元数据随详情内容转场，面包屑固定在上方。 -->
+                <Grid x:Name="DetailMetadata" Grid.Row="0" Style="{StaticResource PageContentStyle}" Padding="32,0,32,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <StackPanel>
-                        <TextBlock
-                            x:Name="DetailMeta"
-                            Style="{StaticResource PageSubtitleTextStyle}"
-                            Text="" TextWrapping="Wrap" />
-                    </StackPanel>
-
-                    <Border
-                        services:CardAppearance.IsCard="True"
-                        x:Name="InstalledBadge"
-                        Grid.Column="1"
-                        Padding="8,3"
-                        HorizontalAlignment="Right"
-                        VerticalAlignment="Top"
-                        Background="{ThemeResource BrandSoftBrush}"
-                        CornerRadius="4"
-                        Visibility="Collapsed">
-                        <TextBlock
-                            FontSize="11"
-                            Foreground="{ThemeResource LinkTextBrush}"
-                            Text="已安装" />
-                    </Border>
+                    <TextBlock x:Name="DetailMeta" VerticalAlignment="Center"
+                               Style="{StaticResource PageSubtitleTextStyle}" TextWrapping="Wrap" />
+                    <Button x:Name="PlayButton" Grid.Column="1" Margin="8,0,0,0" Click="Play_Click"
+                            Content="启动此实例" Style="{StaticResource PrimaryActionButtonStyle}" Visibility="Collapsed" />
                 </Grid>
-            </Grid>
 
-            <ScrollViewer
-                x:Name="DetailScroll"
-                Grid.Row="1"
-                Margin="0,24,0,0"
-                Style="{StaticResource PageScrollStyle}">
-                <Grid x:Name="DetailContent" Style="{StaticResource PageContentStyle}" Padding="32,4,32,24">
-                <StackPanel>
+                <ScrollViewer
+                    x:Name="DetailScroll"
+                    Grid.Row="1"
+                    Margin="0,6,0,0"
+                    Style="{StaticResource PageScrollStyle}">
+                    <Grid x:Name="DetailContent" Style="{StaticResource PageContentStyle}" Padding="32,0,32,24">
+                    <StackPanel>
 
-                    <TextBlock
-                        Style="{StaticResource SectionTitleTextStyle}"
-                        Text="选择模组加载器" />
-                    <TextBlock
-                        Margin="0,6,0,16"
-                        Style="{StaticResource CaptionTextStyle}"
-                        Text="原版只装游戏本体；装了加载器才能用模组。" />
-
-                    <!-- 保留加载器选择卡，按详情区实际宽度换列。 -->
-                    <controls:AdaptiveWrapPanel ItemMinWidth="220" MaxColumns="3" Spacing="8" ContentPadding="6,4,6,4">
-
-                        <ToggleButton
-                            x:Name="CardVanilla"
-                            AutomationProperties.Name="原版"
-                            Tag="vanilla"
-                            MinHeight="132"
-                            Style="{StaticResource LoaderCardStyle}"
-                            Click="LoaderCard_Click">
-                            <StackPanel>
-                                <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/vanilla.png" />
-                                <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="原版" />
-                                <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="纯净游戏本体" />
-                            </StackPanel>
-                        </ToggleButton>
-
-                        <ToggleButton
-                            x:Name="CardFabric"
-                            AutomationProperties.Name="Fabric"
-                            Tag="fabric"
-                            MinHeight="132"
-                            Style="{StaticResource LoaderCardStyle}"
-                            Click="LoaderCard_Click">
-                            <StackPanel>
-                                <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/fabric.png" />
-                                <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="Fabric" />
-                                <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="轻量、跟进快" />
-                            </StackPanel>
-                        </ToggleButton>
-
-                        <ToggleButton
-                            x:Name="CardForge"
-                            AutomationProperties.Name="Forge"
-                            Tag="forge"
-                            MinHeight="132"
-                            Style="{StaticResource LoaderCardStyle}"
-                            Click="LoaderCard_Click">
-                            <StackPanel>
-                                <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/forge.png" />
-                                <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="Forge" />
-                                <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="老牌、模组最多" />
-                            </StackPanel>
-                        </ToggleButton>
-
-                        <ToggleButton
-                            x:Name="CardNeoForge"
-                            AutomationProperties.Name="NeoForge"
-                            Tag="neoforge"
-                            MinHeight="132"
-                            Style="{StaticResource LoaderCardStyle}"
-                            Click="LoaderCard_Click">
-                            <StackPanel>
-                                <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/neoforge.png" />
-                                <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="NeoForge" />
-                                <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="社区接手的新分支" />
-                            </StackPanel>
-                        </ToggleButton>
-
-                        <ToggleButton
-                            x:Name="CardQuilt"
-                            AutomationProperties.Name="Quilt"
-                            Tag="quilt"
-                            MinHeight="132"
-                            Style="{StaticResource LoaderCardStyle}"
-                            Click="LoaderCard_Click">
-                            <StackPanel>
-                                <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/quilt.png" />
-                                <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="Quilt" />
-                                <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="Fabric 的进阶分支" />
-                            </StackPanel>
-                        </ToggleButton>
-                    </controls:AdaptiveWrapPanel>
-
-                    <!-- 加载器版本 -->
-                    <StackPanel
-                        x:Name="LoaderVersionPanel"
-                        Margin="0,20,0,0"
-                        Spacing="8"
-                        Visibility="Collapsed">
-                        <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="加载器版本" />
-                        <Border Style="{StaticResource SettingsItemCardStyle}" Padding="20,16">
-                            <controls:SettingsRow Title="构建版本" Description="选择要安装的加载器版本。">
-                                <controls:SettingsRow.Editor>
-                                    <Grid ColumnSpacing="10" HorizontalAlignment="Right">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <ComboBox
-                                            x:Name="LoaderVersionBox"
-                                            Grid.Column="1" MinHeight="32" MinWidth="180" MaxWidth="300" HorizontalAlignment="Right"
-                                            AutomationProperties.Name="加载器版本"
-                                            SelectionChanged="LoaderVersion_Changed" />
-                                        <ProgressRing
-                                            x:Name="LoaderRing"
-                                            Grid.Column="0"
-                                            Width="18"
-                                            Height="18"
-                                            VerticalAlignment="Center"
-                                            Visibility="Collapsed" />
-                                    </Grid>
-                                </controls:SettingsRow.Editor>
-                            </controls:SettingsRow>
-                        </Border>
-                        <TextBlock
-                            x:Name="LoaderHint"
-                            Style="{StaticResource CaptionTextStyle}"
-                            TextWrapping="Wrap"
-                            Visibility="Collapsed" />
-                        <Button x:Name="LoaderRetryButton" Content="重新获取加载器版本"
-                                Click="LoaderRetry_Click" Visibility="Collapsed" />
-                    </StackPanel>
-
-                    <!-- ================= 实例设置（只对已安装的版本显示） ================= -->
-                    <TextBlock
-                        x:Name="InstanceSectionTitle"
-                        Margin="0,28,0,10"
-                        Style="{StaticResource SectionTitleTextStyle}"
-                        Text="启动设置"
-                        Visibility="Collapsed" />
-
-                    <Border services:CardAppearance.IsCard="True"
-                        x:Name="InstancePanel"
-                        Padding="20,16"
-                        Background="{ThemeResource CardBackgroundBrush}"
-                        BorderBrush="{ThemeResource DividerBrush}"
-                        BorderThickness="1"
-                        CornerRadius="8"
-                        Visibility="Collapsed">
-                        <StackPanel Spacing="16">
-
-                            <controls:SettingsRow Title="最大内存 (MB)" Description="这个实例启动时分配的堆大小。">
-                                <controls:SettingsRow.Editor>
-                                    <NumberBox
-                                        x:Name="MemoryBox"
-                                        Width="140"
-                                        HorizontalAlignment="Right"
-                                        VerticalAlignment="Center"
-                                        Maximum="65536"
-                                        Minimum="1024"
-                                        AutomationProperties.Name="实例最大内存（MB）"
-                                        SpinButtonPlacementMode="Compact"
-                                        ValueChanged="Number_Changed" />
-                                </controls:SettingsRow.Editor>
-                            </controls:SettingsRow>
-
-                            <controls:SettingsRow Title="窗口分辨率" Description="只影响这个实例；全屏时忽略。">
-                                <controls:SettingsRow.Editor>
-                                    <StackPanel
-                                        HorizontalAlignment="Right"
-                                        VerticalAlignment="Center"
-                                        Orientation="Horizontal"
-                                        Spacing="8">
-                                        <NumberBox
-                                            x:Name="WidthBox"
-                                            Width="110"
-                                            Maximum="7680"
-                                            Minimum="320"
-                                            AutomationProperties.Name="实例窗口宽度"
-                                            SpinButtonPlacementMode="Compact"
-                                            ValueChanged="Number_Changed" />
-                                        <TextBlock
-                                            VerticalAlignment="Center"
-                                            Style="{StaticResource CaptionTextStyle}"
-                                            Text="×" />
-                                        <NumberBox
-                                            x:Name="HeightBox"
-                                            Width="110"
-                                            Maximum="4320"
-                                            Minimum="240"
-                                            AutomationProperties.Name="实例窗口高度"
-                                            SpinButtonPlacementMode="Compact"
-                                            ValueChanged="Number_Changed" />
-                                    </StackPanel>
-                                </controls:SettingsRow.Editor>
-                            </controls:SettingsRow>
-
-                            <controls:SettingsRow Title="全屏启动" Description="进游戏直接全屏。">
-                                <controls:SettingsRow.Editor>
-                                    <ToggleSwitch
-                                        x:Name="FullscreenSwitch"
-                                        HorizontalAlignment="Right"
-                                        VerticalAlignment="Center"
-                                        AutomationProperties.Name="全屏启动"
-                                        Toggled="Toggle_Changed" />
-                                </controls:SettingsRow.Editor>
-                            </controls:SettingsRow>
-
-                            <controls:SettingsRow Title="版本隔离" Description="开启后该版本的模组与存档独立存放。">
-                                <controls:SettingsRow.Editor>
-                                    <ToggleSwitch
-                                        x:Name="IsolatedSwitch"
-                                        HorizontalAlignment="Right"
-                                        VerticalAlignment="Center"
-                                        AutomationProperties.Name="版本隔离"
-                                        Toggled="Toggle_Changed" />
-                                </controls:SettingsRow.Editor>
-                            </controls:SettingsRow>
+                        <StackPanel x:Name="DetailErrorPanel" Spacing="6" Margin="0,0,0,8" Visibility="Collapsed">
+                            <TextBlock x:Name="DetailErrorMessage" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                            <Button Content="重试" Click="RetryDetail_Click" AutomationProperties.Name="重新读取版本详情" />
                         </StackPanel>
-                    </Border>
 
-                    <!-- 实例信息 -->
-                    <TextBlock
-                        x:Name="InstanceInfoTitle"
-                        Margin="0,24,0,10"
-                        Style="{StaticResource SectionTitleTextStyle}"
-                        Text="实例"
-                        Visibility="Collapsed" />
+                        <TextBlock
+                            x:Name="LoaderChoiceTitle"
+                            Style="{StaticResource SectionTitleTextStyle}"
+                            Text="选择模组加载器" />
 
-                    <controls:AdaptiveWrapPanel x:Name="InstanceInfoPanel" ItemMinWidth="180"
-                                                MaxColumns="3" Spacing="8" Visibility="Collapsed">
+                        <!-- 保留加载器选择卡，按详情区实际宽度换列。 -->
+                        <controls:AdaptiveWrapPanel x:Name="LoaderChoices" ItemMinWidth="220" MaxColumns="3" Spacing="8" ContentPadding="4,6,4,4">
+
+                            <ToggleButton
+                                x:Name="CardVanilla"
+                                AutomationProperties.Name="原版"
+                                Tag="vanilla"
+                                MinHeight="132"
+                                Style="{StaticResource LoaderCardStyle}"
+                                Click="LoaderCard_Click">
+                                <StackPanel>
+                                    <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/vanilla.png" />
+                                    <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="原版" />
+                                    <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="纯净游戏本体" />
+                                </StackPanel>
+                            </ToggleButton>
+
+                            <ToggleButton
+                                x:Name="CardFabric"
+                                AutomationProperties.Name="Fabric"
+                                Tag="fabric"
+                                MinHeight="132"
+                                Style="{StaticResource LoaderCardStyle}"
+                                Click="LoaderCard_Click">
+                                <StackPanel>
+                                    <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/fabric.png" />
+                                    <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="Fabric" />
+                                    <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="轻量、跟进快" />
+                                </StackPanel>
+                            </ToggleButton>
+
+                            <ToggleButton
+                                x:Name="CardForge"
+                                AutomationProperties.Name="Forge"
+                                Tag="forge"
+                                MinHeight="132"
+                                Style="{StaticResource LoaderCardStyle}"
+                                Click="LoaderCard_Click">
+                                <StackPanel>
+                                    <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/forge.png" />
+                                    <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="Forge" />
+                                    <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="老牌、模组最多" />
+                                </StackPanel>
+                            </ToggleButton>
+
+                            <ToggleButton
+                                x:Name="CardNeoForge"
+                                AutomationProperties.Name="NeoForge"
+                                Tag="neoforge"
+                                MinHeight="132"
+                                Style="{StaticResource LoaderCardStyle}"
+                                Click="LoaderCard_Click">
+                                <StackPanel>
+                                    <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/neoforge.png" />
+                                    <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="NeoForge" />
+                                    <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="社区接手的新分支" />
+                                </StackPanel>
+                            </ToggleButton>
+
+                            <ToggleButton
+                                x:Name="CardQuilt"
+                                AutomationProperties.Name="Quilt"
+                                Tag="quilt"
+                                MinHeight="132"
+                                Style="{StaticResource LoaderCardStyle}"
+                                Click="LoaderCard_Click">
+                                <StackPanel>
+                                    <Image Width="42" Height="42" HorizontalAlignment="Left" Source="ms-appx:///Assets/Blocks/quilt.png" />
+                                    <TextBlock Margin="0,12,0,0" Style="{StaticResource CardTitleTextStyle}" Text="Quilt" />
+                                    <TextBlock Margin="0,2,0,0" Style="{StaticResource CardStatusTextStyle}" Text="Fabric 的进阶分支" />
+                                </StackPanel>
+                            </ToggleButton>
+                        </controls:AdaptiveWrapPanel>
+
+                        <!-- 加载器版本 -->
+                        <StackPanel
+                            x:Name="LoaderVersionPanel"
+                            Margin="0,20,0,0"
+                            Spacing="8"
+                            Visibility="Collapsed">
+                            <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="加载器版本" />
+                            <Border Style="{StaticResource SettingsItemCardStyle}" Padding="20,16">
+                                <controls:SettingsRow Title="构建版本" Description="选择要安装的加载器版本。">
+                                    <controls:SettingsRow.Editor>
+                                        <Grid ColumnSpacing="10" HorizontalAlignment="Right">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <ComboBox
+                                                x:Name="LoaderVersionBox"
+                                                Grid.Column="1" MinHeight="32" MinWidth="180" MaxWidth="300" HorizontalAlignment="Right"
+                                                AutomationProperties.Name="加载器版本"
+                                                SelectionChanged="LoaderVersion_Changed" />
+                                            <ProgressRing
+                                                x:Name="LoaderRing"
+                                                Grid.Column="0"
+                                                Width="18"
+                                                Height="18"
+                                                VerticalAlignment="Center"
+                                                Visibility="Collapsed" />
+                                        </Grid>
+                                    </controls:SettingsRow.Editor>
+                                </controls:SettingsRow>
+                            </Border>
+                            <TextBlock
+                                x:Name="LoaderHint"
+                                Style="{StaticResource CaptionTextStyle}"
+                                TextWrapping="Wrap"
+                                Visibility="Collapsed" />
+                            <Button x:Name="LoaderRetryButton" Content="重新获取加载器版本"
+                                    Click="LoaderRetry_Click" Visibility="Collapsed" />
+                        </StackPanel>
+
+                        <!-- ================= 实例设置（只对已安装的版本显示） ================= -->
+                        <TextBlock
+                            x:Name="InstanceSectionTitle"
+                            Margin="0,6,0,8"
+                            Style="{StaticResource SectionTitleTextStyle}"
+                            Text="启动设置"
+                            Visibility="Collapsed" />
 
                         <Border services:CardAppearance.IsCard="True"
-                            Padding="16,14"
+                            x:Name="InstancePanel"
+                            Padding="20,16"
                             Background="{ThemeResource CardBackgroundBrush}"
                             BorderBrush="{ThemeResource DividerBrush}"
                             BorderThickness="1"
-                            CornerRadius="8">
-                            <StackPanel Spacing="5">
-                                <TextBlock Style="{StaticResource CaptionTextStyle}" Text="占用空间" />
-                                <TextBlock x:Name="SizeValue" Style="{StaticResource MetricValueTextStyle}" Text="—" />
+                            CornerRadius="8"
+                            Visibility="Collapsed">
+                            <StackPanel Spacing="12">
+                                <TextBlock x:Name="EffectiveValues" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+                                <Button Content="编辑启动设置" Click="EditSettings_Click"/>
+                                <controls:AdaptiveWrapPanel Spacing="8">
+                                    <Button Content="更改隔离" Tag="Isolation" Click="Migration_Click"/>
+                                    <Button Content="复制实例" Tag="Clone" Click="Migration_Click"/>
+                                    <Button Content="移动实例" Tag="Move" Click="Migration_Click"/>
+                                    <Button Content="重命名" Tag="Rename" Click="Migration_Click"/>
+                                    <Button Content="导出实例" Tag="Export" Click="Migration_Click"/>
+                                    <Button Content="导出为模板" Tag="Template" Click="Migration_Click"/>
+                                </controls:AdaptiveWrapPanel>
+                                <controls:AdaptiveWrapPanel Spacing="8">
+                                    <Button x:Name="InstanceWorlds" Content="本地世界" Tag="worlds" Click="InstancePage_Click"/>
+                                    <Button x:Name="InstanceScreenshots" Content="截图" Tag="screenshots" Click="InstancePage_Click"/>
+                                    <Button x:Name="InstanceHistory" Content="游玩记录" Tag="history" Click="InstancePage_Click"/>
+                                    <Button x:Name="InstanceMods" Content="管理 Mod" Tag="mods" Click="Resource_Click"/>
+                                    <Button x:Name="InstanceShaders" Content="光影包" Tag="shaders" Click="Resource_Click"/>
+                                    <Button x:Name="InstanceResourcePacks" Content="资源包" Tag="resourcepacks" Click="Resource_Click"/>
+                                    <Button x:Name="InstanceDataPacks" Content="数据包" Tag="datapacks" Click="Resource_Click"/>
+                                    <Button x:Name="InstanceMaps" Content="地图" Tag="maps" Click="Resource_Click"/>
+                                    <Button x:Name="InstanceModpacks" Content="检查整合包更新" Tag="modpacks" Click="Resource_Click"/>
+                                </controls:AdaptiveWrapPanel>
                             </StackPanel>
                         </Border>
 
-                        <Border services:CardAppearance.IsCard="True"
-                            Padding="16,14"
-                            Background="{ThemeResource CardBackgroundBrush}"
-                            BorderBrush="{ThemeResource DividerBrush}"
-                            BorderThickness="1"
-                            CornerRadius="8">
-                            <StackPanel Spacing="5">
-                                <TextBlock Style="{StaticResource CaptionTextStyle}" Text="Mod" />
-                                <TextBlock x:Name="ModCountValue" Style="{StaticResource MetricValueTextStyle}" Text="—" />
-                            </StackPanel>
-                        </Border>
+                        <!-- 实例信息 -->
+                        <TextBlock
+                            x:Name="InstanceInfoTitle"
+                            Margin="0,24,0,10"
+                            Style="{StaticResource SectionTitleTextStyle}"
+                            Text="实例"
+                            Visibility="Collapsed" />
 
-                        <Border services:CardAppearance.IsCard="True"
-                            Padding="16,14"
-                            Background="{ThemeResource CardBackgroundBrush}"
-                            BorderBrush="{ThemeResource DividerBrush}"
-                            BorderThickness="1"
-                            CornerRadius="8">
-                            <StackPanel Spacing="5">
-                                <TextBlock Style="{StaticResource CaptionTextStyle}" Text="存档" />
-                                <TextBlock x:Name="SavesValue" Style="{StaticResource MetricValueTextStyle}" Text="—" />
-                            </StackPanel>
-                        </Border>
-                    </controls:AdaptiveWrapPanel>
+                        <controls:AdaptiveWrapPanel x:Name="InstanceInfoPanel" ItemMinWidth="180"
+                                                    MaxColumns="3" Spacing="8" Visibility="Collapsed">
 
-                    <controls:AdaptiveWrapPanel Spacing="8">
+                            <Border services:CardAppearance.IsCard="True"
+                                Padding="16,14"
+                                Background="{ThemeResource CardBackgroundBrush}"
+                                BorderBrush="{ThemeResource DividerBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8">
+                                <StackPanel Spacing="5">
+                                    <TextBlock Style="{StaticResource CaptionTextStyle}" Text="占用空间" />
+                                    <TextBlock x:Name="SizeValue" Style="{StaticResource MetricValueTextStyle}" Text="—" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border services:CardAppearance.IsCard="True"
+                                Padding="16,14"
+                                Background="{ThemeResource CardBackgroundBrush}"
+                                BorderBrush="{ThemeResource DividerBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8">
+                                <StackPanel Spacing="5">
+                                    <TextBlock Style="{StaticResource CaptionTextStyle}" Text="Mod" />
+                                    <TextBlock x:Name="ModCountValue" Style="{StaticResource MetricValueTextStyle}" Text="—" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border services:CardAppearance.IsCard="True"
+                                Padding="16,14"
+                                Background="{ThemeResource CardBackgroundBrush}"
+                                BorderBrush="{ThemeResource DividerBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8">
+                                <StackPanel Spacing="5">
+                                    <TextBlock Style="{StaticResource CaptionTextStyle}" Text="存档" />
+                                    <TextBlock x:Name="SavesValue" Style="{StaticResource MetricValueTextStyle}" Text="—" />
+                                </StackPanel>
+                            </Border>
+                        </controls:AdaptiveWrapPanel>
+
                         <Button
                             x:Name="OpenModsButton"
                             Margin="0,12,0,0"
@@ -527,181 +464,76 @@
                             Visibility="Collapsed" />
 
                         <Button
-                            x:Name="CheckModUpdateButton"
-                            Margin="0,12,0,0"
-                            Click="CheckModUpdate_Click"
-                            Content="检查 Mod 更新"
+                            x:Name="RepairButton"
+                            Margin="0,8,0,0"
+                            Click="Repair_Click"
+                            Content="检查与修复…"
                             Visibility="Collapsed" />
-                    </controls:AdaptiveWrapPanel>
 
-                    <Button
-                        x:Name="RepairButton"
-                        Margin="0,8,0,0"
-                        Click="Repair_Click"
-                        Content="校验并修复文件"
-                        Visibility="Collapsed" />
+                        <Button
+                            x:Name="DeleteButton"
+                            Margin="0,8,0,0"
+                            Click="Delete_Click"
+                            Content="删除这个版本"
+                            Visibility="Collapsed" />
 
-                    <Button
-                        x:Name="DeleteButton"
-                        Margin="0,8,0,0"
-                        Click="Delete_Click"
-                        Content="删除这个版本"
-                        Visibility="Collapsed" />
+                        <InfoBar
+                            x:Name="WarnBar"
+                            Visibility="Collapsed" Margin="0,8,0,0"
+                            IsClosable="False"
+                            IsOpen="False"
+                            Severity="Warning" />
 
-                    <!-- ================= Mod 管理 ================= -->
-                    <TextBlock
-                        x:Name="ModSectionTitle"
-                        Margin="0,24,0,10"
-                        Style="{StaticResource SectionTitleTextStyle}"
-                        Text="Mod 管理"
-                        Visibility="Collapsed" />
+                        <!-- 安装动作 -->
+                        <Border services:CardAppearance.IsCard="True"
+                            Margin="0,10,0,0"
+                            Padding="20,18"
+                            Background="{ThemeResource ThreatCardBackgroundBrush}"
+                            CornerRadius="8">
+                            <Grid x:Name="InstallLayout"
+                                  SizeChanged="InstallLayout_SizeChanged">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <StackPanel VerticalAlignment="Center">
+                                    <Button x:Name="OpenTaskButton" Click="OpenTask_Click" Content="查看下载任务" Visibility="Collapsed"/>
+                                    <TextBlock
+                                        x:Name="InstallSummary"
+                                        Style="{StaticResource BodyTextStyle}"
+                                        Text="将安装" TextWrapping="Wrap" />
+                                    <TextBlock
+                                        x:Name="InstallHint"
+                                        Margin="0,3,0,0"
+                                        Style="{StaticResource CardStatusTextStyle}"
+                                        Text="客户端 / 依赖库 / 资源文件" TextWrapping="Wrap" />
+                                </StackPanel>
 
-                    <Border services:CardAppearance.IsCard="True"
-                        x:Name="ModPanel"
-                        Padding="16,14"
-                        AllowDrop="True"
-                        Background="{ThemeResource CardBackgroundBrush}"
-                        BorderBrush="{ThemeResource DividerBrush}"
-                        BorderThickness="1"
-                        CornerRadius="8"
-                        DragOver="Mods_DragOver"
-                        Drop="Mods_Drop"
-                        Visibility="Collapsed">
-                        <StackPanel Spacing="10">
-                            <TextBlock
-                                Style="{StaticResource CaptionTextStyle}"
-                                Text="把 .jar 拖到这里即可安装；也可以在这里禁用或卸载。" />
-
-                            <TextBlock
-                                x:Name="ModEmptyHint"
-                                Style="{StaticResource BodyTextStyle}"
-                                Text="还没有安装任何 Mod。" />
-
-                            <ListView
-                                x:Name="ModList"
-                                SelectionMode="None"
-                                ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                                ScrollViewer.VerticalScrollMode="Disabled">
-                                <ListView.ItemContainerStyle>
-                                    <Style TargetType="ListViewItem">
-                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                        <Setter Property="Padding" Value="0" />
-                                        <Setter Property="Margin" Value="0" />
-                                        <Setter Property="MinHeight" Value="0" />
-                                        <Setter Property="CornerRadius" Value="0" />
-                                        <Setter Property="Background" Value="Transparent" />
-                                    </Style>
-                                </ListView.ItemContainerStyle>
-                                <ListView.ItemTemplate>
-                                    <DataTemplate>
-                                        <Grid
-                                            Padding="0,8"
-                                            ColumnSpacing="12">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-
-                                            <FontIcon
-                                                Grid.Column="0"
-                                                VerticalAlignment="Center"
-                                                FontSize="15"
-                                                Foreground="{ThemeResource SecondaryTextBrush}"
-                                                Glyph="&#xE7B8;" />
-
-                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                                <TextBlock
-                                                    Style="{StaticResource CardTitleTextStyle}"
-                                                    Text="{Binding Name}"
-                                                    TextTrimming="CharacterEllipsis"
-                                                    TextWrapping="NoWrap" />
-                                                <TextBlock
-                                                    Margin="0,2,0,0"
-                                                    Style="{StaticResource CardStatusTextStyle}"
-                                                    Text="{Binding Info}" />
-                                            </StackPanel>
-
-                                            <Button
-                                                Grid.Column="2"
-                                                MinHeight="32"
-                                                Padding="12,0"
-                                                VerticalAlignment="Center"
-                                                Click="ModToggle_Click"
-                                                Content="{Binding ToggleText}"
-                                                FontSize="12"
-                                                Tag="{Binding}" />
-
-                                            <Button
-                                                Grid.Column="3"
-                                                MinHeight="32"
-                                                Padding="12,0"
-                                                VerticalAlignment="Center"
-                                                Click="ModDelete_Click"
-                                                Content="卸载"
-                                                FontSize="12"
-                                                Tag="{Binding}" />
-                                        </Grid>
-                                    </DataTemplate>
-                                </ListView.ItemTemplate>
-                            </ListView>
-                        </StackPanel>
-                    </Border>
-
-                    <InfoBar
-                        x:Name="WarnBar"
-                        Margin="0,16,0,0"
-                        IsClosable="False"
-                        IsOpen="False"
-                        Severity="Warning" />
-
-                    <!-- 安装动作 -->
-                    <Border services:CardAppearance.IsCard="True"
-                        Margin="0,24,0,0"
-                        Padding="20,18"
-                        Background="{ThemeResource ThreatCardBackgroundBrush}"
-                        CornerRadius="8">
-                        <Grid x:Name="InstallLayout" ColumnSpacing="20" RowSpacing="12"
-                              SizeChanged="InstallLayout_SizeChanged">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-                            <StackPanel VerticalAlignment="Center">
-                                <TextBlock
-                                    x:Name="InstallSummary"
-                                    Style="{StaticResource BodyTextStyle}"
-                                    Text="将安装" TextWrapping="Wrap" />
-                                <TextBlock
-                                    x:Name="InstallHint"
-                                    Margin="0,3,0,0"
-                                    Style="{StaticResource CardStatusTextStyle}"
-                                    Text="客户端 / 依赖库 / 资源文件" TextWrapping="Wrap" />
-                            </StackPanel>
-
-                            <controls:AdaptiveWrapPanel x:Name="InstallActions" Grid.Column="1"
-                                HorizontalAlignment="Right"
-                                VerticalAlignment="Center"
-                                Spacing="8">
-                                <Button
-                                    x:Name="InstallButton"
-                                    services:InteractionMotion.IsEnabled="True"
-                                    MinWidth="112"
-                                    MinHeight="32"
-                                    Click="Install_Click"
-                                    Content="下载并安装"
-                                    Style="{StaticResource PrimaryActionButtonStyle}" />
-                            </controls:AdaptiveWrapPanel>
-                        </Grid>
-                    </Border>
-                </StackPanel>
-                </Grid>
-            </ScrollViewer>
+                                <controls:AdaptiveWrapPanel x:Name="InstallActions" Grid.Column="1"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center"
+                                    Spacing="8">
+                                    <Button
+                                        x:Name="InstallButton"
+                                        services:InteractionMotion.IsEnabled="True"
+                                        MinWidth="112"
+                                        MinHeight="32"
+                                        Click="Install_Click"
+                                        Content="下载并安装"
+                                        Style="{StaticResource PrimaryActionButtonStyle}" />
+                                </controls:AdaptiveWrapPanel>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+                    </Grid>
+                </ScrollViewer>
+            </Grid>
+            <ProgressRing x:Name="DetailRing" Width="36" Height="36" IsActive="False" Visibility="Collapsed"
+                          HorizontalAlignment="Center" VerticalAlignment="Center" AutomationProperties.Name="正在读取版本详情" />
         </Grid>
     </Grid>
 </Page>

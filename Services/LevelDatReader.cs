@@ -1,235 +1,162 @@
-﻿using System;
-using System.IO;
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 
 namespace LinxLauncher.Services;
 
-/// <summary>
-/// 从 level.dat 里读出这个世界是用哪个版本存的。
-///
-/// level.dat 是 gzip 压缩的 NBT。不用完整解析整棵树，只要顺着
-/// Data → Version → Name 找到那个字符串就够了——高版本存档在低版本打开会损坏，
-/// 所以云存档列表上得标清楚。
-/// </summary>
+/// <summary>读取 Java 世界的根 Data 复合标签，完整遍历 NBT 以识别截断文件。</summary>
 public static class LevelDatReader
 {
     public sealed class Info
     {
-        public string Version { get; init; } = "";
-
-        /// <summary>游戏内记录的「上次游玩时间」。上传时间和它无关，比新旧只能靠这个。</summary>
-        public DateTime LastPlayedUtc { get; init; }
+        public string Name { get; internal set; } = "";
+        public string Version { get; internal set; } = "";
+        public int? DataVersion { get; internal set; }
+        public DateTime LastPlayedUtc { get; internal set; }
     }
 
     public static Info? Read(string levelDatPath)
     {
         try
         {
-            if (!File.Exists(levelDatPath)) return null;
-
-            using var fs = File.OpenRead(levelDatPath);
-            using var gz = new GZipStream(fs, CompressionMode.Decompress);
-
-            var version = "";
-            long lastPlayed = 0;
-
-            Walk(gz, 0, ref version, ref lastPlayed);
-
-            return string.IsNullOrEmpty(version) && lastPlayed == 0
-                ? null
-                : new Info
-                {
-                    Version = version,
-                    // MC 存的是毫秒时间戳
-                    LastPlayedUtc = lastPlayed > 0
-                        ? DateTimeOffset.FromUnixTimeMilliseconds(lastPlayed).UtcDateTime
-                        : DateTime.MinValue,
-                };
+            using var file = File.OpenRead(levelDatPath);
+            return Read(file);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    internal static Info? Read(Stream file)
+    {
+        try
+        {
+            if (file.Length < 18) return null;
+            file.Seek(-4, SeekOrigin.End);
+            Span<byte> trailer = stackalloc byte[4];
+            file.ReadExactly(trailer);
+            uint expectedSize = BinaryPrimitives.ReadUInt32LittleEndian(trailer);
+            file.Position = 0;
+            using var gzip = new GZipStream(file, CompressionMode.Decompress, leaveOpen: true);
+            return new Parser(gzip).Read(expectedSize);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
         {
             return null;
         }
     }
 
-    /// <summary>
-    /// 递归读 NBT。只看两条路径：
-    ///   Version/Name          → 版本号
-    ///   LastPlayed            → 上次游玩时间
-    /// 其它一律跳过（按类型算长度）。
-    /// </summary>
-    private static void Walk(Stream s, int depth, ref string version, ref long lastPlayed)
+    private enum Scope { Other, Root, Data, Version }
+
+    private sealed class Parser(Stream input)
     {
-        if (depth > 6) return;   // 防止畸形文件把栈打穿
+        private readonly Info _info = new();
+        private readonly byte[] _scratch = new byte[8192];
+        private int _remaining = 64 * 1024 * 1024;
+        private bool _hasData;
 
-        while (true)
+        public Info Read(uint expectedSize)
         {
-            var type = s.ReadByte();
-            if (type <= 0) return;   // End
+            if (Byte() != 10) throw new InvalidDataException();
+            StringValue();
+            Compound(Scope.Root, 0);
+            if (!_hasData || input.ReadByte() != -1 || expectedSize != 64 * 1024 * 1024 - _remaining) throw new InvalidDataException();
+            return _info;
+        }
 
-            var name = ReadString(s, out var ok);
-            if (!ok) return;
+        private void ReadBytes(Span<byte> bytes)
+        {
+            if (bytes.Length > _remaining) throw new InvalidDataException();
+            _remaining -= bytes.Length;
+            input.ReadExactly(bytes);
+        }
 
+        private byte Byte() { ReadBytes(_scratch.AsSpan(0, 1)); return _scratch[0]; }
+        private int Int() { ReadBytes(_scratch.AsSpan(0, 4)); return BinaryPrimitives.ReadInt32BigEndian(_scratch); }
+        private string StringValue()
+        {
+            ReadBytes(_scratch.AsSpan(0, 2));
+            var bytes = new byte[BinaryPrimitives.ReadUInt16BigEndian(_scratch)];
+            ReadBytes(bytes);
+            // Java 的 modified UTF-8 将补充平面字符写成两个 surrogate。
+            return Encoding.UTF8.GetString(ConvertModifiedUtf8(bytes));
+        }
+
+        private static byte[] ConvertModifiedUtf8(byte[] bytes)
+        {
+            if (!bytes.Contains((byte)0xed) && !bytes.Contains((byte)0xc0)) return bytes;
+            var chars = new StringBuilder();
+            for (int i = 0; i < bytes.Length;)
+            {
+                int b = bytes[i++];
+                if (b < 128) chars.Append((char)b);
+                else if ((b & 0xe0) == 0xc0 && i < bytes.Length)
+                    chars.Append((char)(((b & 31) << 6) | (bytes[i++] & 63)));
+                else if ((b & 0xf0) == 0xe0 && i + 1 < bytes.Length)
+                    chars.Append((char)(((b & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63)));
+                else return bytes;
+            }
+            return Encoding.UTF8.GetBytes(chars.ToString());
+        }
+
+        private void Skip(long count)
+        {
+            if (count < 0 || count > _remaining) throw new InvalidDataException();
+            while (count > 0)
+            {
+                int size = (int)Math.Min(_scratch.Length, count);
+                ReadBytes(_scratch.AsSpan(0, size));
+                count -= size;
+            }
+        }
+
+        private void Compound(Scope scope, int depth)
+        {
+            while (true)
+            {
+                byte type = Byte();
+                if (type == 0) return;
+                Payload(type, StringValue(), scope, depth + 1);
+            }
+        }
+
+        private void Payload(byte type, string name, Scope scope, int depth)
+        {
+            if (depth > 128) throw new InvalidDataException();
             switch (type)
             {
-                case 0x01: Skip(s, 1); break;                       // Byte
-                case 0x02: Skip(s, 2); break;                       // Short
-                case 0x03: Skip(s, 4); break;                       // Int
-                case 0x04:                                          // Long
-                {
-                    var v = ReadLong(s);
-                    if (name == "LastPlayed" && lastPlayed == 0) lastPlayed = v;
+                case 1: Skip(1); break;
+                case 2: Skip(2); break;
+                case 3 when scope == Scope.Data && name == "DataVersion": _info.DataVersion = Int(); break;
+                case 3 or 5: Skip(4); break;
+                case 4 when scope == Scope.Data && name == "LastPlayed":
+                    ReadBytes(_scratch.AsSpan(0, 8));
+                    long time = BinaryPrimitives.ReadInt64BigEndian(_scratch);
+                    if (time > 0 && time <= 253402300799999) _info.LastPlayedUtc = DateTimeOffset.FromUnixTimeMilliseconds(time).UtcDateTime;
                     break;
-                }
-                case 0x05: Skip(s, 4); break;                       // Float
-                case 0x06: Skip(s, 8); break;                       // Double
-
-                case 0x07:                                          // ByteArray
-                {
-                    var len = ReadInt(s);
-                    Skip(s, Math.Max(0, len));
+                case 4 or 6: Skip(8); break;
+                case 7 or 11 or 12: Skip((long)Int() * (type == 7 ? 1 : type == 11 ? 4 : 8)); break;
+                case 8:
+                    string text = StringValue();
+                    if (scope == Scope.Data && name == "LevelName") _info.Name = text;
+                    if (scope == Scope.Version && name == "Name") _info.Version = text;
                     break;
-                }
-
-                case 0x08:                                          // String
-                {
-                    var value = ReadString(s, out var ok2);
-                    if (!ok2) return;
-
-                    if (name == "Name" && string.IsNullOrEmpty(version) && LooksLikeVersion(value))
-                        version = value;
+                case 9:
+                    byte item = Byte();
+                    int count = Int();
+                    if (count < 0 || count > _remaining || (count > 0 && item is 0 or > 12)) throw new InvalidDataException();
+                    for (int i = 0; i < count; i++) Payload(item, "", Scope.Other, depth + 1);
                     break;
-                }
-
-                case 0x09:                                          // List
-                {
-                    var elem = s.ReadByte();
-                    var count = ReadInt(s);
-                    for (var i = 0; i < count && i < 100000; i++)
+                case 10:
+                    var nested = (scope, name) switch
                     {
-                        switch (elem)
-                        {
-                            case 0x01: Skip(s, 1); break;
-                            case 0x02: Skip(s, 2); break;
-                            case 0x03: Skip(s, 4); break;
-                            case 0x04: Skip(s, 8); break;
-                            case 0x05: Skip(s, 4); break;
-                            case 0x06: Skip(s, 8); break;
-                            case 0x07: Skip(s, ReadInt(s)); break;
-                            case 0x08: ReadString(s, out _); break;
-                            case 0x0A: Walk(s, depth + 1, ref version, ref lastPlayed); break;
-                            case 0x0B: Skip(s, 4 * ReadInt(s)); break;
-                            case 0x0C: Skip(s, 8 * ReadInt(s)); break;
-                            default: return;
-                        }
-                    }
+                        (Scope.Root, "Data") => Scope.Data,
+                        (Scope.Data, "Version") => Scope.Version,
+                        _ => Scope.Other
+                    };
+                    if (nested == Scope.Data) _hasData = true;
+                    Compound(nested, depth);
                     break;
-                }
-
-                case 0x0A:                                          // Compound
-                {
-                    // 只关心 Data 和 Version 两层，其它也进去看一眼，代价很小
-                    Walk(s, depth + 1, ref version, ref lastPlayed);
-                    break;
-                }
-
-                case 0x0B:                                          // IntArray
-                {
-                    var len = ReadInt(s);
-                    Skip(s, Math.Max(0, len) * 4);
-                    break;
-                }
-
-                case 0x0C:                                          // LongArray
-                {
-                    var len = ReadInt(s);
-                    Skip(s, Math.Max(0, len) * 8);
-                    break;
-                }
-
-                default:
-                    return;
+                default: throw new InvalidDataException();
             }
-
-            if (name == "LastPlayed" && lastPlayed == 0)
-            {
-                // 上一次读 Long 时已经跳过了，这里读不到值，留给调用方兜底
-            }
-        }
-    }
-
-    private static bool LooksLikeVersion(string s)
-    {
-        // "1.19.2" / "1.20.1" 这类
-        if (s.Length < 3 || s.Length > 24) return false;
-        return char.IsDigit(s[0]) && s.Contains('.');
-    }
-
-    private static string ReadString(Stream s, out bool ok)
-    {
-        ok = false;
-        var b1 = s.ReadByte();
-        var b2 = s.ReadByte();
-        if (b1 < 0 || b2 < 0) return "";
-
-        var len = (b1 << 8) | b2;
-        if (len <= 0 || len > 4096) { ok = len == 0; return ""; }
-
-        var buf = new byte[len];
-        var read = 0;
-        while (read < len)
-        {
-            var n = s.Read(buf, read, len - read);
-            if (n <= 0) return "";
-            read += n;
-        }
-
-        ok = true;
-        return Encoding.UTF8.GetString(buf);
-    }
-
-    private static long ReadLong(Stream s)
-    {
-        var b = new byte[8];
-        var read = 0;
-        while (read < 8)
-        {
-            var n = s.Read(b, read, 8 - read);
-            if (n <= 0) return 0;
-            read += n;
-        }
-
-        long v = 0;
-        for (var i = 0; i < 8; i++) v = (v << 8) | b[i];
-        return v;
-    }
-
-    private static int ReadInt(Stream s)
-    {
-        var b = new byte[4];
-        var read = 0;
-        while (read < 4)
-        {
-            var n = s.Read(b, read, 4 - read);
-            if (n <= 0) return 0;
-            read += n;
-        }
-
-        return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
-    }
-
-    private static void Skip(Stream s, int count)
-    {
-        if (count <= 0) return;
-
-        var buf = new byte[Math.Min(count, 8192)];
-        var left = count;
-        while (left > 0)
-        {
-            var n = s.Read(buf, 0, Math.Min(buf.Length, left));
-            if (n <= 0) return;
-            left -= n;
         }
     }
 }

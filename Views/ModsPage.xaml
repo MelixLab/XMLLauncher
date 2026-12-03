@@ -16,18 +16,32 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <StackPanel x:Name="ModHeader" Spacing="10" MaxWidth="1136" Margin="32,28,32,0">
-            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="Mod 下载" />
-            <TextBlock
-                Style="{StaticResource PageSubtitleTextStyle}"
-                Text="从 Modrinth 搜索 Mod，按加载器和游戏版本筛选，直接装进选中的实例。"
-                TextWrapping="Wrap" />
-        </StackPanel>
+        <Grid x:Name="ModHeader" MaxWidth="1136" Margin="32,28,32,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="PageTitle" Style="{StaticResource PageTitleTextStyle}" Text="资源库" VerticalAlignment="Center" />
+            <Button x:Name="CartButton" Grid.Column="1" Margin="0,0,8,0" Visibility="Collapsed" Click="Cart_Click" />
+            <DropDownButton Grid.Column="2" Content="更多操作">
+                <DropDownButton.Flyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem x:Name="LocalItem" Text="从本地文件安装" Click="Local_Click" />
+                        <MenuFlyoutItem x:Name="ResumeItem" Visibility="Collapsed" Click="Resume_Click" />
+                        <MenuFlyoutItem x:Name="ManageItem" Text="管理已安装的 Mod" Visibility="Collapsed" Click="Manage_Click" />
+                        <MenuFlyoutItem Text="选择或创建实例" Click="Create_Click" />
+                        <MenuFlyoutItem x:Name="SiteItem" Text="在 CurseForge 浏览地图" Visibility="Collapsed" Click="Site_Click" />
+                    </MenuFlyout>
+                </DropDownButton.Flyout>
+            </DropDownButton>
+        </Grid>
 
-        <Grid x:Name="SearchRow" Grid.Row="1" Margin="32,20,32,0" MaxWidth="1136" ColumnSpacing="8">
+        <Grid x:Name="SearchRow" Grid.Row="1" Margin="32,12,32,0" MaxWidth="1136" ColumnSpacing="8">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -46,23 +60,10 @@
 
         <controls:AdaptiveWrapPanel x:Name="FilterHost" Grid.Row="2" Margin="32,8,32,0" MaxWidth="1136" ItemMinWidth="180" MaxColumns="3" Spacing="8">
             <ComboBox
-                x:Name="LoaderBox"
-                HorizontalAlignment="Stretch"
-                Header="加载器"
-                SelectedIndex="0"
-                SelectionChanged="Filter_Changed">
-                <ComboBoxItem Content="全部加载器" />
-                <ComboBoxItem Content="Fabric" />
-                <ComboBoxItem Content="Forge" />
-                <ComboBoxItem Content="NeoForge" />
-                <ComboBoxItem Content="Quilt" />
-            </ComboBox>
-            <ComboBox
                 x:Name="TargetBox"
                 HorizontalAlignment="Stretch"
-                DisplayMemberPath="Id"
                 Header="目标实例"
-                PlaceholderText="装到哪个版本"
+                PlaceholderText="选择目标实例"
                 SelectionChanged="Target_Changed" />
             <ComboBox
                 x:Name="SortBox"
@@ -75,9 +76,22 @@
                 <ComboBoxItem Content="最近更新" />
                 <ComboBoxItem Content="最新发布" />
             </ComboBox>
+            <ComboBox x:Name="WorldBox" Header="目标世界" SelectionChanged="World_Changed" HorizontalAlignment="Stretch" />
+            <ComboBox x:Name="ChannelBox" HorizontalAlignment="Stretch" Header="发行渠道" SelectedIndex="0" SelectionChanged="Channel_Changed">
+                <ComboBoxItem Content="Release" /><ComboBoxItem Content="Release + Beta" /><ComboBoxItem Content="全部（含 Alpha）" />
+            </ComboBox>
         </controls:AdaptiveWrapPanel>
 
-            <Grid Grid.Row="3" Margin="0,12,0,24">
+        <StackPanel x:Name="ContextPanel" Grid.Row="3" MaxWidth="1136" Margin="32,0">
+            <controls:AdaptiveWrapPanel x:Name="MapActions" Margin="0,12,0,0" Spacing="8" Visibility="Collapsed">
+                <Button Content="导入地图 ZIP" Click="Local_Click" />
+                <Button Content="管理本地世界" Click="Worlds_Click" />
+            </controls:AdaptiveWrapPanel>
+            <TextBlock x:Name="ActionStatus" Margin="0,8,0,0" TextWrapping="Wrap" IsTextSelectionEnabled="True"
+                       AutomationProperties.LiveSetting="Polite" Visibility="Collapsed" />
+        </StackPanel>
+
+            <Grid x:Name="ResultsPanel" Grid.Row="4" Margin="0,12,0,24">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
@@ -87,13 +101,15 @@
                 <Border services:CardAppearance.IsCard="True" x:Name="ResultBackground" Grid.RowSpan="3" MaxWidth="1136" Margin="32,0"
                         Background="{ThemeResource CardBackgroundBrush}" BorderBrush="{ThemeResource DividerBrush}"
                         BorderThickness="1" CornerRadius="8" IsHitTestVisible="False" />
-                <TextBlock
-                    x:Name="StatusText"
-                    Margin="44,12,44,8" MaxWidth="1112"
-                    FontSize="12.5"
-                    Foreground="{ThemeResource SecondaryTextBrush}"
-                    Text="Modrinth · 搜索结果"
-                    TextWrapping="Wrap" />
+                <Grid x:Name="ResultHeader" Margin="44,12,44,8" MaxWidth="1112">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <ProgressRing x:Name="LoadingRing" Width="16" Height="16" Margin="0,0,8,0" IsActive="False" Visibility="Collapsed" />
+                    <TextBlock x:Name="StatusText" Grid.Column="1" FontSize="12.5" VerticalAlignment="Center"
+                               Foreground="{ThemeResource SecondaryTextBrush}" TextWrapping="Wrap" />
+                </Grid>
 
                 <ListView
                     x:Name="ResultList"
@@ -150,7 +166,7 @@
                                     Grid.Column="2"
                                     VerticalAlignment="Center"
                                     Click="Install_Click"
-                                    Content="安装" />
+                                    Content="选择版本与文件" />
                             </Grid>
                         </DataTemplate>
                     </ListView.ItemTemplate>
@@ -159,13 +175,14 @@
                 <ScrollViewer
                     x:Name="ResultState"
                     Grid.Row="1"
-                    HorizontalContentAlignment="Stretch"
+                    VerticalAlignment="Center"
+                    HorizontalContentAlignment="Center"
+                    VerticalContentAlignment="Center"
                     HorizontalScrollBarVisibility="Disabled"
                     HorizontalScrollMode="Disabled"
                     VerticalScrollBarVisibility="Auto"
                     Visibility="Collapsed">
                     <StackPanel MaxWidth="480" Margin="16,24" HorizontalAlignment="Center" Spacing="12">
-                        <ProgressRing x:Name="LoadingRing" Width="32" Height="32" IsActive="False" Visibility="Collapsed" />
                         <FontIcon
                             x:Name="StateIcon"
                             FontFamily="{ThemeResource SymbolThemeFontFamily}"
@@ -195,19 +212,11 @@
 
                 <Grid x:Name="ResultFooter" Grid.Row="2" Margin="44,10,44,12" MaxWidth="1112" ColumnSpacing="8" Visibility="Collapsed">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <ProgressRing
-                        x:Name="MoreLoadingRing"
-                        Width="16"
-                        Height="16"
-                        IsActive="False"
-                        Visibility="Collapsed" />
                     <TextBlock
                         x:Name="FootHint"
-                        Grid.Column="1"
                         MaxLines="3"
                         VerticalAlignment="Center"
                         FontSize="12"
@@ -216,7 +225,7 @@
                         TextWrapping="Wrap" />
                     <Button
                         x:Name="MoreButton"
-                        Grid.Column="2"
+                        Grid.Column="1"
                         VerticalAlignment="Center"
                         Click="More_Click"
                         Content="加载更多"

@@ -6,7 +6,7 @@ namespace LinxLauncher.Services;
 public static class GlobalCorners
 {
     private static ResourceDictionary? _squareResources;
-    private static bool? _square;
+    private static double? _lastRadius;
 
     // 这些键由当前项目引用的 WinUI generic.xaml 定义，值均为 CornerRadius。
     private static readonly string[] RadiusKeys =
@@ -25,15 +25,16 @@ public static class GlobalCorners
     public static bool ApplyResources(FrameworkElement? navigation)
     {
         bool square = AppState.Settings.GlobalCardCornersEnabled;
-        if (_square == square) return false;
-        _square = square;
+        double radius = square ? WindowAppearance.Radius : -1;
+        if (_lastRadius == radius) return false;
+        _lastRadius = radius;
         if (_squareResources is not null)
             Application.Current.Resources.MergedDictionaries.Remove(_squareResources);
         _squareResources = null;
         if (square)
         {
             _squareResources = new ResourceDictionary();
-            foreach (string key in RadiusKeys) _squareResources[key] = new CornerRadius(0);
+            foreach (string key in RadiusKeys) _squareResources[key] = new CornerRadius(radius);
             Application.Current.Resources.MergedDictionaries.Add(_squareResources);
         }
 
@@ -42,7 +43,7 @@ public static class GlobalCorners
             foreach (var value in navigation.Resources.ThemeDictionaries.Values)
                 if (value is ResourceDictionary dictionary)
                     dictionary["NavigationViewContentGridCornerRadius"] = square
-                        ? new CornerRadius(0) : new CornerRadius(8, 0, 0, 0);
+                        ? new CornerRadius(radius, 0, 0, 0) : new CornerRadius(8, 0, 0, 0);
         return true;
     }
 }

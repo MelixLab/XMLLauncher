@@ -28,7 +28,7 @@ public sealed partial class AccountsPage : Page
     private const double StripHeight = 80;
     private const double StripOverlap = 22;
 
-    private static readonly TimeSpan AnimDuration = TimeSpan.FromMilliseconds(240);
+    private static TimeSpan AnimDuration => TimeSpan.FromMilliseconds(240 * WindowAppearance.MotionAmount);
 
     private sealed class CardRefs
     {
@@ -44,6 +44,7 @@ public sealed partial class AccountsPage : Page
         public required Border KindBadge { get; init; }
         public required AdaptiveWrapPanel Actions { get; init; }
         public required Button SkinButton { get; init; }
+        public required Button DefaultButton { get; init; }
         public required Button RefreshToken { get; init; }
         public required Image Avatar { get; init; }
         public required TextBlock Initial { get; init; }
@@ -60,11 +61,13 @@ public sealed partial class AccountsPage : Page
 
     private readonly Dictionary<string, CardRefs> _cards = new();
     private readonly List<string> _order = new();
-    private readonly UISettings _uiSettings = new();
     private readonly ViewTransition _viewTransition;
     private Storyboard? _deckAnimation;
     private SkinsPage? _skinPage;
     private string? _returnAccountId;
+    private string? _viewedId;
+    private CancellationTokenSource? _lifetime;
+    private CancellationTokenSource? _cardAction;
 
     private void PageScroller_SizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -112,6 +115,9 @@ public sealed partial class AccountsPage : Page
     {
         AccountStore.Instance.Changed -= OnStoreChanged;
         StopDeckAnimation();
+        _lifetime ??= new();
+        WardrobeService.DisplayChanged -= DisplayChanged;
+        WardrobeService.DisplayChanged += DisplayChanged;
         AccountStore.Instance.Changed += OnStoreChanged;
         Refresh();
     }
@@ -119,8 +125,18 @@ public sealed partial class AccountsPage : Page
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         AccountStore.Instance.Changed -= OnStoreChanged;
+        WardrobeService.DisplayChanged -= DisplayChanged;
+        _lifetime?.Cancel();
+        _lifetime?.Dispose();
+        _lifetime = null;
         StopDeckAnimation();
     }
+
+    private void DisplayChanged(string accountId) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (IsLoaded && _cards.TryGetValue(accountId, out var card) && AccountService.Store.FindById(accountId) is { } account)
+            _ = UpdateAvatarsAsync(card, account);
+    });
 
     private void OnStoreChanged() => DispatcherQueue.TryEnqueue(Refresh);
 
@@ -142,6 +158,7 @@ public sealed partial class AccountsPage : Page
 
     internal void ShowSkin(string? accountId, bool animate = true)
     {
+        _cardAction?.Cancel();
         if (_skinPage is null)
         {
             _skinPage = new SkinsPage();
@@ -150,7 +167,7 @@ public sealed partial class AccountsPage : Page
         _returnAccountId = string.IsNullOrWhiteSpace(accountId) ? AccountService.Current?.Id : accountId;
         _skinPage.ShowAccount(_returnAccountId);
         StopDeckAnimation();
-        AccountBreadcrumb.ParentTitle = "账户";
+        AccountBreadcrumb.ParentTitle = "游戏账号";
         AccountBreadcrumb.CurrentTitle = "皮肤";
         if (animate)
             _viewTransition.Show(SkinView, forward: true, AccountBreadcrumb.FocusParent);
@@ -162,7 +179,7 @@ public sealed partial class AccountsPage : Page
     {
         _skinPage?.StopPreview();
         AccountBreadcrumb.ParentTitle = string.Empty;
-        AccountBreadcrumb.CurrentTitle = "账户";
+        AccountBreadcrumb.CurrentTitle = "游戏账号";
         if (restoreFocus)
             _viewTransition.Show(PageScroller, forward: false, RestoreAccountFocus);
         else
@@ -186,6 +203,12 @@ public sealed partial class AccountsPage : Page
         var accounts = AccountService.Store.Accounts.ToList();
         var current = AccountService.Current;
 
+        if (!accounts.Any(a => a.Id == _viewedId))
+        {
+            _cardAction?.Cancel();
+            _viewedId = current?.Id;
+        }
+
         // 账户增删才重建卡片；单纯切换只做动画，卡片实例不动
         var needRebuild = accounts.Count != _cards.Count ||
                           accounts.Any(a => !_cards.ContainsKey(a.Id));
@@ -200,8 +223,8 @@ public sealed partial class AccountsPage : Page
 
         // 目标顺序：当前账户第一，其余保持原有相对顺序
         var target = new List<string>();
-        if (current is not null && _cards.ContainsKey(current.Id)) target.Add(current.Id);
-        target.AddRange(_order.Where(id => id != current?.Id && _cards.ContainsKey(id)));
+        if (_viewedId != null && _cards.ContainsKey(_viewedId)) target.Add(_viewedId);
+        target.AddRange(_order.Where(id => id != _viewedId && _cards.ContainsKey(id)));
 
         var reordered = !_order.SequenceEqual(target);
         if (_deckAnimation is null || reordered || needRebuild)
@@ -210,7 +233,7 @@ public sealed partial class AccountsPage : Page
         _order.Clear();
         _order.AddRange(target);
 
-        CountText.Text = accounts.Count == 1 ? "1 个账户" : $"{accounts.Count} 个账户";
+        CountText.Text = AccountService.Store.LoadError ?? (accounts.Count == 0 ? "添加游戏角色后即可启动游戏。" : $"{accounts.Count} 个游戏角色");
 
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
@@ -240,7 +263,7 @@ public sealed partial class AccountsPage : Page
         var previous = _cards.ToDictionary(pair => pair.Key,
             pair => (Top: Canvas.GetTop(pair.Value.Root), Height: pair.Value.Root.Height));
         StopDeckAnimation();
-        animate = animate && IsLoaded && _uiSettings.AnimationsEnabled;
+        animate = animate && IsLoaded && WindowAppearance.NavigateWithMotion;
         var storyboard = new Storyboard();
         double cursor = 0;
         double total = 0;
@@ -448,13 +471,27 @@ public sealed partial class AccountsPage : Page
         var removeButton = SmallButton("删除");
         removeButton.Click += async (_, _) => await RemoveAsync(account.Id);
 
+        var setDefault = SmallButton("设为默认");
+        setDefault.Click += (_, _) =>
+        {
+            try { AccountService.SetCurrent(account.Id); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { MainWindow.Instance?.Toast("保存默认角色失败，请重试。", true); }
+        };
+
         var actions = new AdaptiveWrapPanel
         {
             Spacing = 8,
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, 10, 0, 0),
-            Children = { skinButton, refreshButton, removeButton }
+            Children = { setDefault, skinButton, refreshButton, removeButton }
         };
+
+        if (!account.IsMicrosoft)
+        {
+            var rename = SmallButton("改名");
+            rename.Click += async (_, _) => await RenameOfflineAsync(account.Id);
+            actions.Children.Insert(1, rename);
+        }
 
         var expandedRow = new Grid { ColumnSpacing = 18 };
         expandedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -543,7 +580,7 @@ public sealed partial class AccountsPage : Page
             Content = compactRow
         };
         selector.Click += (_, _) => SelectAccount(account.Id);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(selector, $"使用账户 {account.Name}");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(selector, $"查看游戏角色 {account.Name}");
         var compact = new Grid
         {
             Visibility = Visibility.Collapsed,
@@ -578,6 +615,7 @@ public sealed partial class AccountsPage : Page
             KindBadge = kindBadge,
             Actions = actions,
             SkinButton = skinButton,
+            DefaultButton = setDefault,
             RefreshToken = refreshButton,
             Avatar = avatar,
             Initial = initial,
@@ -600,14 +638,15 @@ public sealed partial class AccountsPage : Page
 
     private void SelectAccount(string accountId)
     {
-        if (AccountService.Current?.Id == accountId) return;
-        AccountService.SetCurrent(accountId);
-        MainWindow.Instance?.RefreshAccountUi();
+        if (_viewedId == accountId) return;
+        _cardAction?.Cancel();
+        _viewedId = accountId;
         Refresh();
     }
 
     private void UpdateCard(CardRefs refs, GameAccount account, bool isCurrent)
     {
+        refs.DefaultButton.Visibility = isCurrent ? Visibility.Collapsed : Visibility.Visible;
         refs.Name.Text = account.Name;
         refs.Kind.Text = account.KindText;
         refs.Uuid.Text = FormatUuid(account.EffectiveUuid);
@@ -616,13 +655,18 @@ public sealed partial class AccountsPage : Page
             ? $"皮肤 · {(account.SkinSource == "mojang" ? "正版档案" : "本地导入")} · {account.ModelText}"
             : $"默认皮肤 · {(account.SkinModel == "slim" ? "Alex" : "Steve")}";
 
-        refs.Skin.Text = isCurrent ? skinText + " · 使用中" : skinText;
+        refs.Skin.Text = isCurrent ? skinText + " · 默认游戏角色" : skinText;
 
         refs.CompactName.Text = account.Name;
-        refs.CompactMeta.Text = $"{account.KindText} · {account.ModelText}";
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(refs.Selector, $"使用账户 {account.Name}");
+        refs.CompactMeta.Text = isCurrent ? $"{account.KindText} · 默认游戏角色" : account.KindText;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(refs.Selector, $"查看游戏角色 {account.Name}");
 
         refs.RefreshToken.Visibility = account.IsMicrosoft ? Visibility.Visible : Visibility.Collapsed;
+        if (account.IsMicrosoft)
+        {
+            refs.RefreshToken.Content = account.HasUsableToken ? "验证授权" : "恢复授权";
+            if (!account.HasUsableToken) refs.Skin.Text += " · 需要验证授权";
+        }
 
         refs.KindBadge.Background = account.IsMicrosoft
             ? ThemeService.Brush("BrandSoftBrush")
@@ -636,11 +680,15 @@ public sealed partial class AccountsPage : Page
         _ = UpdateAvatarsAsync(refs, account);
     }
 
-    private static async Task UpdateAvatarsAsync(CardRefs refs, GameAccount account)
+    private async Task UpdateAvatarsAsync(CardRefs refs, GameAccount account)
     {
         var version = ++refs.AvatarVersion;
-        var source = await SkinService.RenderAvatarAsync(account.SkinPath, 104, account.SkinModel);
-        if (version != refs.AvatarVersion) return;
+        var role = AccountService.IdentityOf(account);
+        ImageSource? source;
+        try { source = await SkinService.GetDisplayAvatarAsync(role.AccountId, 104); }
+        catch (Exception ex) { Log.Warn("读取衣柜头像失败：" + ex.Message); source = null; }
+        if (version != refs.AvatarVersion || _lifetime == null || !AccountService.IsValid(role) ||
+            !_cards.TryGetValue(role.AccountId, out var current) || current != refs) return;
 
         if (source is null)
         {
@@ -708,7 +756,10 @@ public sealed partial class AccountsPage : Page
             return;
         }
 
-        var account = AccountService.AddOffline(name);
+        GameAccount account;
+        try { account = AccountService.AddOffline(name); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { MainWindow.Instance?.Toast("保存角色失败，请检查配置目录。", true); return; }
+        _viewedId = account.Id;
         MainWindow.Instance?.RefreshAccountUi();
         Refresh();
         MainWindow.Instance?.Toast($"已添加离线账户「{account.Name}」");
@@ -716,16 +767,17 @@ public sealed partial class AccountsPage : Page
 
     private async void MsLogin_Click(object sender, RoutedEventArgs e)
     {
-        if (MainWindow.Instance is null) return;
+        if (_lifetime == null) return;
 
         MsLoginButton.IsEnabled = false;
         try
         {
-            var ok = await MainWindow.Instance.MicrosoftLoginAsync();
-            if (ok)
+            var added = await GameAccountDialog.SignInAsync(XamlRoot, null, _lifetime.Token);
+            if (added != null)
             {
+                _viewedId = added.AccountId;
                 Refresh();
-                MainWindow.Instance.RefreshAccountUi();
+                MainWindow.Instance?.RefreshAccountUi();
             }
         }
         finally
@@ -736,39 +788,46 @@ public sealed partial class AccountsPage : Page
 
     private async Task RefreshTokenAsync(string accountId)
     {
-        var account = AccountService.Store.FindById(accountId);
-        if (account?.IsMicrosoft != true) return;
-
-        if (string.IsNullOrEmpty(account.RefreshToken))
-        {
-            MainWindow.Instance?.Toast("这个账户没有刷新令牌，请重新登录一次。", true);
-            return;
-        }
-
+        var role = AccountService.Capture(accountId);
+        if (role?.IsMicrosoft != true || _lifetime == null || _cardAction is { IsCancellationRequested: false }) return;
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _cardAction = operation;
+        var token = operation.Token;
         try
         {
-            var refreshed = await MsAuthService.RefreshAsync(account.RefreshToken!, default);
-            if (refreshed is null)
-            {
-                MainWindow.Instance?.Toast("续期失败：刷新令牌可能已经失效，请重新登录。", true);
-                return;
-            }
-
-            account.Name = refreshed.Name;
-            account.Uuid = GameAccount.NormalizeUuid(refreshed.Uuid);
-            account.AccessToken = refreshed.AccessToken;
-            account.RefreshToken = string.IsNullOrEmpty(refreshed.RefreshToken) ? account.RefreshToken : refreshed.RefreshToken;
-            account.ExpiresAt = refreshed.ExpiresAt;
-            AccountService.Save(account);
-
-            Refresh();
-            MainWindow.Instance?.Toast("正版令牌已续期。");
+            await AccountService.ResolveAsync(role, true, token);
+            if (!token.IsCancellationRequested && _viewedId == accountId && AccountService.IsValid(role))
+                MainWindow.Instance?.Toast($"已验证角色「{role.Name}」。");
         }
-        catch (Exception ex)
+        catch (GameReauthenticationRequiredException)
         {
-            Log.Warn("手动续期失败：" + ex.Message);
-            MainWindow.Instance?.Toast("续期失败：" + ex.Message, true);
+            if (!token.IsCancellationRequested && _viewedId == accountId && AccountService.IsValid(role))
+                await GameAccountDialog.SignInAsync(XamlRoot, role, token);
         }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { if (!token.IsCancellationRequested) MainWindow.Instance?.Toast("保存角色授权失败，请重试。", true); }
+        finally { if (_cardAction == operation) _cardAction = null; }
+    }
+
+    private async Task RenameOfflineAsync(string accountId)
+    {
+        var role = AccountService.Capture(accountId);
+        if (role?.IsMicrosoft != false) return;
+        var name = new TextBox { Header = "新的游戏名", Text = role.Name, MaxLength = 16 };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = $"为离线角色「{role.Name}」改名", PrimaryButtonText = "确认改名",
+            CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close, IsPrimaryButtonEnabled = false,
+            Content = new StackPanel { Spacing = 12, Children = { name, new TextBlock { TextWrapping = TextWrapping.Wrap,
+                Text = "改名会生成新的游戏 UUID。原有世界中的背包和玩家数据仍属于旧 UUID。" } } }
+        };
+        name.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = name.Text.Trim() is { Length: > 0 } value && value != role.Name;
+        FontService.ApplyToDialog(dialog);
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        try { AccountService.RenameOffline(role, name.Text); }
+        catch (InvalidDataException ex) { MainWindow.Instance?.Toast(ex.Message, true); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { MainWindow.Instance?.Toast("保存角色名失败，请检查配置目录。", true); }
+        catch (OperationCanceledException) { MainWindow.Instance?.Toast("该角色已变更，请重新选择。", true); }
     }
 
     private async Task RemoveAsync(string accountId)
@@ -783,8 +842,8 @@ public sealed partial class AccountsPage : Page
             Content = new TextBlock
             {
                 Text = account.IsMicrosoft
-                    ? "这个账户的登录令牌和本地皮肤会一起删掉。微软账号本身不会受影响，之后还能重新登录。"
-                    : "这个离线账户和它的本地皮肤会从本机删掉。",
+                    ? "从启动器移除这个角色和登录凭据。本地衣柜和游玩记录会保留。"
+                    : "从启动器移除这个离线角色。本地衣柜和游玩记录会保留。",
                 TextWrapping = TextWrapping.Wrap,
                 FontFamily = FontService.BodyFont
             },
@@ -797,10 +856,32 @@ public sealed partial class AccountsPage : Page
 
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
 
-        AccountService.Remove(accountId);
+        var token = _lifetime?.Token ?? new CancellationToken(true);
+        var identity = AccountService.IdentityOf(account);
+        try
+        {
+            await MigrateAndRemoveAsync(account, identity, token);
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex) { MainWindow.Instance?.Toast("未移除角色：" + ex.Message, true); return; }
+        try { WardrobeService.Unbind(accountId); }
+        catch (Exception ex) { MainWindow.Instance?.Toast("角色已移除，衣柜展示关联未清理：" + ex.Message, true); return; }
         MainWindow.Instance?.RefreshAccountUi();
         Refresh();
         MainWindow.Instance?.Toast($"已删除账户「{account.Name}」");
+    }
+
+    private static async Task MigrateAndRemoveAsync(GameAccount account, GameIdentity identity, CancellationToken token)
+    {
+        await WardrobeService.MigrateAsync(account, token);
+        token.ThrowIfCancellationRequested();
+        lock (AccountService.Store.Gate)
+        {
+            var current = AccountService.Store.FindById(identity.AccountId);
+            if (current == null || !AccountService.IsValid(identity) || !string.IsNullOrWhiteSpace(current.SkinFile))
+                throw new OperationCanceledException("角色或旧皮肤已变更，请重新确认。");
+            AccountService.Remove(identity.AccountId);
+        }
     }
 
     // ================= 工具 =================

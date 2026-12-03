@@ -186,7 +186,7 @@ public static class ThemeService
 
             ApplyPalette(s, EffectiveMaterial);
             RefreshLiveBrushes();
-            ApplyTitleBar(dark);
+            ApplyTitleBar();
             AppearanceChanged?.Invoke();
         }
         catch (Exception ex)
@@ -235,6 +235,12 @@ public static class ThemeService
 
     private static void ApplyBackdrop(ThemeMaterial material)
     {
+        if (WindowAppearance.MotionAmount == 0)
+        {
+            StopBackdropTransition();
+            if (_currentBackdrop != material) ReplaceBackdrop(material);
+            return;
+        }
         if (_backdropTransitionActive && (_pendingBackdrop ?? _currentBackdrop) == material) return;
 
         if (!_backdropTransitionActive)
@@ -562,9 +568,11 @@ public static class ThemeService
 
     // ================= 标题栏 =================
 
-    private static void ApplyTitleBar(bool dark)
+    internal static void ApplyTitleBar()
     {
         if (_window is null) return;
+        bool immersive = _window is MainWindow { HasGameSurface: true };
+        bool dark = immersive || IsDark;
 
         try
         {
@@ -582,6 +590,8 @@ public static class ThemeService
             if (!AppWindowTitleBar.IsCustomizationSupported()) return;
 
             var bar = _window.AppWindow.TitleBar;
+            // Keep the shell or game visible beneath the system caption buttons.
+            bar.ButtonBackgroundColor = bar.ButtonInactiveBackgroundColor = Colors.Transparent;
             bar.ButtonForegroundColor = dark ? Colors.White : Color.FromArgb(255, 0x1B, 0x1B, 0x1B);
             bar.ButtonHoverForegroundColor = dark ? Colors.White : Colors.Black;
             bar.ButtonHoverBackgroundColor = dark

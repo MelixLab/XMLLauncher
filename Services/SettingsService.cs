@@ -1,10 +1,36 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace LinxLauncher.Services;
 
-public sealed class AppSettings
+public sealed record WallpaperSettings(string? File = null, int Fill = 0, double Opacity = 35,
+    bool IncludeNavigation = false, bool DimWhenInactive = true);
+
+public class LaunchLifecycleSettings
+{
+    private AfterLaunchPolicy? _policy;
+    public AfterLaunchPolicy AfterLaunchPolicy
+    {
+        get => _policy ?? AfterLaunchPolicy.Background;
+        set { if (Enum.IsDefined(value)) _policy = value; }
+    }
+
+    // Import the old switch only when the file has no explicit policy, in either JSON property order.
+    [JsonPropertyName("ExitLauncherAfterGameStarts"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyExitLauncherAfterGameStarts
+    {
+        get => null;
+        set { if (value is bool exit) _policy ??= exit ? AfterLaunchPolicy.ExitLauncher : AfterLaunchPolicy.Background; }
+    }
+    public bool BackupBeforeLaunch { get; set; }
+    public bool BackupAfterNormalExit { get; set; }
+    public int AutoBackupsToKeep { get; set; } = 5;
+}
+
+public sealed class AppSettings : LaunchLifecycleSettings
 {
     public string GameDir { get; set; } = "";
     public string PlayerName { get; set; } = "Steve";
@@ -59,6 +85,11 @@ public sealed class AppSettings
 
     /// <summary>全局边角选择，默认圆角。</summary>
     public bool GlobalRoundedCards { get; set; } = true;
+    public double GlobalCornerRadius { get; set; }
+    public int LayoutDensity { get; set; }
+    public int AnimationLevel { get; set; } = 2;
+    public double AnimationStrength { get; set; } = 100;
+    public WallpaperSettings Wallpaper { get; set; } = new();
 
     /// <summary>试用 WinUI 原生 TitleBar，默认关闭，使用旧紧凑标题栏。</summary>
     public bool UseNewTitleBar { get; set; }
@@ -121,12 +152,21 @@ public sealed class AppSettings
     public DateTime? MsExpiresAt { get; set; }
 
     /// <summary>按实例 id 存的独立配置（没存过就用全局设置）。</summary>
-    public Dictionary<string, InstanceSettings> Instances { get; set; } = new();
+    [JsonIgnore]
+    public Dictionary<string, InstanceSettings> Instances { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    // Older builds keyed overrides by version name. Only the library from that settings file may claim them.
+    [JsonPropertyName("Instances"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, InstanceSettings>? LegacyInstances { get; set; }
+    public string? LegacyInstanceRoot { get; set; }
 }
 
 /// <summary>单个版本的独立启动配置。</summary>
 public sealed class InstanceSettings
 {
+    public string? JavaHome { get; set; }
+    public string? ExtraJvmArgs { get; set; }
+    public string? ExtraGameArgs { get; set; }
     public int? MemoryMb { get; set; }
     public int? Width { get; set; }
     public int? Height { get; set; }
@@ -145,188 +185,143 @@ public static class SettingsService
     /// <summary>上一次从磁盘读到（或写回磁盘）的样子，用来算「我们到底改了哪些字段」。</summary>
     private static AppSettings? _baseline;
 
-    public static AppSettings Current => _current ??= Load();
+    private static Dictionary<string, InstanceRow> _bound = new(StringComparer.OrdinalIgnoreCase);
+    private static string? _boundLibrary;
+    public static AppSettings Current => _current ?? Load();
 
     public static AppSettings Load()
     {
         lock (Gate)
         {
-            try
-            {
-                if (File.Exists(Paths.SettingsFile))
-                {
-                    var json = File.ReadAllText(Paths.SettingsFile);
-                    var s = Json.Parse<AppSettings>(json);
-                    if (s is not null)
-                    {
-                        // ★ 必须回写到 _current：Save() 那个「_current 为空就直接返回」的守卫
-                        //   一旦漏了这句，所有保存都会静默失败。
-                        _current = s;
-                        _baseline = Clone(s);
-                        Apply(s);
-                        return s;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("读取设置失败：" + ex.Message);
-            }
-
-            var fresh = new AppSettings { GameDir = Paths.GameDir };
-            _current = fresh;
-            _baseline = Clone(fresh);
-            Apply(fresh);
-            return fresh;
+            // This mixed legacy file also contains account state. A stale backup cannot authorize a login or import.
+            var settings = AtomicJsonStore.Read(Paths.SettingsFile, AppJsonContext.Default.AppSettings);
+            _current = settings ?? new AppSettings { GameDir = Paths.DefaultGameDir };
+            if (string.IsNullOrWhiteSpace(_current.GameDir)) _current.GameDir = Paths.DefaultGameDir;
+            _baseline = Clone(_current);
+            if (_current.LegacyInstances?.Count > 0) _current.LegacyInstanceRoot ??= _current.GameDir;
+            Paths.GameDir = _current.GameDir;
+            Endpoints.UseMirror = _current.UseMirror;
+            return _current;
         }
     }
 
-    /// <summary>
-    /// 保存设置。
-    ///
-    /// 直接整份覆盖写有个老问题：同时开两个启动器时，后退出那个会把先改的内容抹掉。
-    /// 这里改成「三方合并」：读回磁盘上的最新版本，只把我们**确实改过**的字段盖上去，
-    /// 再原子替换文件（先写临时文件再替换），避免写一半被读到半截 JSON。
-    /// </summary>
+    /// <summary>Read only the four lifecycle preferences for a headless recorder, without initializing UI or loading account fields.</summary>
+    public static LaunchLifecycleSettings ReadLifecycleSettings() =>
+        AtomicJsonStore.Read(Paths.SettingsFile, AppJsonContext.Default.LaunchLifecycleSettings) ?? new LaunchLifecycleSettings();
+
+    internal static void BindInstances()
+    {
+        lock (Gate)
+        {
+            var settings = Current;
+            _boundLibrary = Paths.GameDir;
+            _bound = InstanceCatalog.Projection(_boundLibrary);
+            settings.Instances.Clear();
+            foreach (var pair in _bound)
+                if (pair.Value.Settings != null) settings.Instances[pair.Key] = CloneInstance(pair.Value.Settings);
+        }
+    }
+
+    internal static InstanceSettings CloneInstance(InstanceSettings value) => new()
+    {
+        JavaHome = value.JavaHome, ExtraJvmArgs = value.ExtraJvmArgs, ExtraGameArgs = value.ExtraGameArgs,
+        Isolated = value.Isolated, Width = value.Width, Height = value.Height, MemoryMb = value.MemoryMb, Fullscreen = value.Fullscreen
+    };
+
+    private static AppSettings Clone(AppSettings value) => JsonSerializer.Deserialize(JsonSerializer.Serialize(value,
+        AppJsonContext.Default.AppSettings), AppJsonContext.Default.AppSettings)!;
+
     public static void Save() => TrySave();
 
-    /// <summary>保留原有保存入口，同时允许设置页准确反馈写盘结果。</summary>
     public static bool TrySave()
     {
         lock (Gate)
         {
             try
             {
-                if (_current is null) _current = Load();
-                if (_current is null) return false;
-
-                var disk = TryReadFromDisk() ?? new AppSettings { GameDir = Paths.GameDir };
-                var merged = Merge(disk, _current, _baseline ?? new AppSettings());
-
-                WriteAtomic(merged);
-
+                InstanceCatalog.CheckReadable();
+                var settings = Current;
+                SaveInstanceChanges(settings);
+                var type = AppJsonContext.Default.AppSettings;
+                var merged = AtomicJsonStore.Update(Paths.SettingsFile, type, disk =>
+                {
+                    var current = JsonSerializer.SerializeToNode(settings, type);
+                    var baseline = JsonSerializer.SerializeToNode(_baseline, type);
+                    var latest = JsonSerializer.SerializeToNode(disk ?? new AppSettings { GameDir = Paths.GameDir }, type);
+                    var result = MergeValue(baseline, current, latest)!.Deserialize(type)!;
+                    // Claim legacy keys exactly once. Keep unresolved keys and their original library together.
+                    if (result.LegacyInstances is { } legacy && result.LegacyInstanceRoot is { } source)
+                    {
+                        var claimed = InstanceCatalog.ClaimedLegacy(source);
+                        foreach (var key in legacy.Keys.Where(claimed.Contains).ToArray()) legacy.Remove(key);
+                        if (legacy.Count == 0) result.LegacyInstances = null;
+                    }
+                    return result;
+                });
+                foreach (var property in type.Properties)
+                    if (property.Get != null && property.Set != null && property.Name != nameof(AppSettings.Instances))
+                        property.Set(settings, property.Get(merged));
+                settings.LegacyInstances = merged.LegacyInstances;
                 _baseline = Clone(merged);
-
-                // 内存里的对象是 AppState.Settings 指着的那一份，别换掉它；
-                // 只把「磁盘上有、我们没动」的字段回填进来（比如实例配置）。
-                SyncFromMerged(merged, _current);
+                BindInstances();
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception ex) { Log.Warn("保存设置失败：" + ex.Message); return false; }
+        }
+    }
+
+    private static JsonNode? MergeValue(JsonNode? before, JsonNode? current, JsonNode? disk)
+    {
+        if (JsonNode.DeepEquals(before, current)) return disk?.DeepClone();
+        if (before is not JsonObject old || current is not JsonObject now || disk is not JsonObject latest) return current?.DeepClone();
+        var result = (JsonObject)latest.DeepClone();
+        foreach (var pair in old) if (!now.ContainsKey(pair.Key)) result.Remove(pair.Key);
+        foreach (var pair in now)
+            if (!old.ContainsKey(pair.Key) || !JsonNode.DeepEquals(old[pair.Key], pair.Value))
+                result[pair.Key] = MergeValue(old[pair.Key], pair.Value, latest[pair.Key]);
+        return result;
+    }
+
+    private static void SaveInstanceChanges(AppSettings settings)
+    {
+        if (_boundLibrary == null) return;
+        var type = AppJsonContext.Default.InstanceSettings;
+        var changes = new List<(InstanceRow Row, InstanceSettings? Value)>();
+        var known = _bound;
+        if (settings.Instances.Keys.Any(key => !_bound.ContainsKey(key)) && InstanceCatalog.SamePath(_boundLibrary, Paths.GameDir))
+        {
+            new VersionService().ScanInstalled(); // A .mrpack may have committed its version immediately before this save.
+            known = InstanceCatalog.Projection(_boundLibrary);
+        }
+        foreach (var name in _bound.Keys.Union(settings.Instances.Keys, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!_bound.TryGetValue(name, out var row) && !known.TryGetValue(name, out row)) continue;
+            settings.Instances.TryGetValue(name, out var value);
+            if (!JsonNode.DeepEquals(JsonSerializer.SerializeToNode(row.Settings, type), JsonSerializer.SerializeToNode(value, type)))
+                changes.Add((row, value));
+        }
+        if (changes.Count == 0) return;
+        var moving = changes.Where(c => (c.Value?.Isolated ?? false) != (c.Row.Settings?.Isolated ?? false)).ToArray();
+        using var lease = moving.Length == 0 ? null : RootAccess.AcquireAsync(Guid.NewGuid(), moving.Select(c => c.Row.Target).ToArray(),
+            moving.SelectMany(c => new[] { c.Row.Target.GameRoot, c.Value?.Isolated == true ? c.Row.Target.VersionRoot : c.Row.Target.LibraryRoot })
+                .Select(r => new RootClaim(r, "", RootScope.GameData, RootAccessMode.Write)).ToArray(), default).AsTask().GetAwaiter().GetResult();
+        InstanceCatalog.Edit(state =>
+        {
+            foreach (var (bound, value) in changes)
             {
-                Log.Warn("保存设置失败：" + ex.Message);
-                return false;
+                if (!state.Rows.TryGetValue(bound.Target.InstanceId, out var row) || InstanceCatalog.Pending(state, bound.Target.InstanceId)) continue;
+                if (row.Target.PathRevision != bound.Target.PathRevision) throw new IOException("实例路径已更改，请刷新设置。");
+                var baseline = JsonSerializer.SerializeToNode(bound.Settings ?? new InstanceSettings(), type);
+                var latest = JsonSerializer.SerializeToNode(row.Settings ?? new InstanceSettings(), type);
+                var next = value == null ? null : MergeValue(baseline, JsonSerializer.SerializeToNode(value, type), latest)!.Deserialize(type);
+                var target = row.Target;
+                if ((row.Settings?.Isolated ?? false) != (next?.Isolated ?? false))
+                    target = target with { PathRevision = checked(target.PathRevision + 1),
+                        Layout = next?.Isolated == true ? InstanceLayout.Isolated : InstanceLayout.Shared,
+                        GameRoot = next?.Isolated == true ? target.VersionRoot : target.LibraryRoot };
+                state.Rows[target.InstanceId] = new InstanceRow(target, next);
             }
-        }
-    }
-
-    private static AppSettings? TryReadFromDisk()
-    {
-        try
-        {
-            if (!File.Exists(Paths.SettingsFile)) return null;
-            var text = File.ReadAllText(Paths.SettingsFile);
-            return Json.Parse<AppSettings>(text);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    /// <summary>把 current 相对 baseline 的改动应用到 disk 上。</summary>
-    [System.Diagnostics.CodeAnalysis.DynamicDependency(
-        System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties, typeof(AppSettings))]
-    private static AppSettings Merge(AppSettings disk, AppSettings current, AppSettings baseline)
-    {
-        foreach (var prop in typeof(AppSettings).GetProperties())
-        {
-            if (!prop.CanRead || !prop.CanWrite) continue;
-            if (prop.Name == nameof(AppSettings.Instances)) continue;
-
-            var now = prop.GetValue(current);
-            var before = prop.GetValue(baseline);
-            if (Equals(now, before)) continue; // 我们没改，就保留磁盘上的值
-
-            prop.SetValue(disk, now);
-        }
-
-        // Instances 按 key 逐个合并：只覆盖我们改过/新增的 key，不碰别人的
-        var currentInst = Json.Write(current.Instances);
-        var baselineInst = Json.Write(baseline.Instances);
-
-        if (!string.Equals(currentInst, baselineInst, StringComparison.Ordinal))
-        {
-            foreach (var pair in current.Instances)
-                disk.Instances[pair.Key] = pair.Value;
-        }
-
-        return disk;
-    }
-
-    private static void SyncFromMerged(AppSettings merged, AppSettings current)
-    {
-        try
-        {
-            foreach (var pair in merged.Instances)
-            {
-                if (!current.Instances.ContainsKey(pair.Key))
-                    current.Instances[pair.Key] = pair.Value;
-            }
-        }
-        catch { }
-    }
-
-    private static void WriteAtomic(AppSettings settings)
-    {
-        Directory.CreateDirectory(Paths.AppData);
-
-        var json = Json.Write(settings);
-        var tmp = Paths.SettingsFile + ".tmp";
-
-        for (int attempt = 0; attempt < 4; attempt++)
-        {
-            try
-            {
-                File.WriteAllText(tmp, json);
-
-                if (File.Exists(Paths.SettingsFile))
-                    File.Replace(tmp, Paths.SettingsFile, null);
-                else
-                    File.Move(tmp, Paths.SettingsFile);
-
-                return;
-            }
-            catch (IOException)
-            {
-                // 另一个实例正占着文件，等一下再试
-                System.Threading.Thread.Sleep(60 * (attempt + 1));
-            }
-        }
-
-        // 实在换不过去就退回到普通写入，至少让这次改动落地
-        File.WriteAllText(Paths.SettingsFile, json);
-        try { File.Delete(tmp); } catch { }
-    }
-
-    private static AppSettings Clone(AppSettings s)
-    {
-        try
-        {
-            return Json.Parse<AppSettings>(Json.Write(s)) ?? new AppSettings();
-        }
-        catch
-        {
-            return new AppSettings();
-        }
-    }
-
-    private static void Apply(AppSettings s)
-    {
-        if (!string.IsNullOrWhiteSpace(s.GameDir)) Paths.GameDir = s.GameDir;
-        else s.GameDir = Paths.GameDir;
-
-        Endpoints.UseMirror = s.UseMirror;
-        Paths.EnsureCore();
+            return true;
+        });
     }
 }

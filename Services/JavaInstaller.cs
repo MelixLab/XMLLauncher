@@ -2,13 +2,13 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace LinxLauncher.Services;
 
-/// <summary>一个可以下载的 Java 运行时包。</summary>
 public sealed class JavaPackage
 {
     public int Major { get; init; }
@@ -18,145 +18,113 @@ public sealed class JavaPackage
     public long Size { get; init; }
 }
 
-/// <summary>
-/// Java 运行时自动获取：本机找不到版本要求的 Java 时，从 Adoptium（Temurin）下 zip 解到
-/// 启动器自己的 runtime 目录，JavaService 下次扫描就能看到。
-/// 这是「干净机器上装完启动器就能直接开游戏」的关键一环。
-/// </summary>
 public static class JavaInstaller
 {
-    private const string Api = "https://api.adoptium.net/v3/assets/latest/{0}/hotspot" +
-                               "?architecture=x64&image_type=jdk&os=windows&vendor=eclipse";
-
-    /// <summary>查一下这个主版本能下哪个包（不下载）。</summary>
     public static async Task<JavaPackage?> FindAsync(int major, CancellationToken ct)
     {
-        try
+        if (major <= 0) return null;
+        var architecture = JavaService.Architecture switch { "x64" => "x64", "arm64" => "aarch64", "x86" => "x32", _ => null };
+        if (architecture == null) return null;
+        foreach (var image in new[] { "jre", "jdk" })
         {
-            var text = await Http.Client.GetStringAsync(string.Format(Api, major), ct);
-
-            using var doc = JsonDocument.Parse(text);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
-                return null;
-
-            var first = doc.RootElement[0];
-            if (!first.TryGetProperty("binary", out var binary) ||
-                !binary.TryGetProperty("package", out var package))
-                return null;
-
-            var link = package.TryGetProperty("link", out var l) ? l.GetString() ?? "" : "";
-            var name = package.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
-            var size = package.TryGetProperty("size", out var s) && s.TryGetInt64(out var bytes) ? bytes : 0;
-            var sha = package.TryGetProperty("checksum", out var c) ? c.GetString() : null;
-
-            if (string.IsNullOrEmpty(link)) return null;
-
-            // 只要 zip；msi 需要静默安装，不适合启动器代劳
-            if (!name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            var api = $"https://api.adoptium.net/v3/assets/latest/{major}/hotspot?architecture={architecture}&image_type={image}&os=windows&vendor=eclipse";
+            using var response = await Http.Client.GetAsync(api, ct).ConfigureAwait(false);
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound) continue;
+            response.EnsureSuccessStatusCode();
+            using var metadata = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            foreach (var asset in metadata.RootElement.EnumerateArray())
             {
-                var zipLink = link.Replace(".msi", ".zip", StringComparison.OrdinalIgnoreCase);
-                if (!link.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) return null;
+                if (!asset.TryGetProperty("binary", out var binary) || !binary.TryGetProperty("package", out var file)) continue;
+                var name = file.GetProperty("name").GetString() ?? "";
+                var url = file.GetProperty("link").GetString();
+                var sha = file.GetProperty("checksum").GetString();
+                var size = file.GetProperty("size").GetInt64();
+                if (size <= 0 || !IsDigest(sha) || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+                    !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps) continue;
+                return new() { Major = major, Name = name, Url = uri.AbsoluteUri, Size = size, Sha256 = sha };
             }
-
-            return new JavaPackage { Major = major, Name = name, Url = link, Size = size, Sha256 = sha };
         }
-        catch (Exception ex)
-        {
-            Log.Warn($"查询 Java {major} 下载地址失败：{ex.Message}");
-            return null;
-        }
+        return null;
     }
 
-    /// <summary>
-    /// 确保本机有满足要求的 Java：有就直接返回，没有就下载 + 解压 + 重新扫描。
-    /// progress(说明, 0~1)。
-    /// </summary>
+    private static bool IsDigest(string? sha) => sha is { Length: 64 } && sha.All(Uri.IsHexDigit);
+
     public static async Task<JavaInfo?> EnsureAsync(int major, Action<string, double>? progress, CancellationToken ct)
     {
-        var existing = JavaService.Pick(major);
-        if (existing is not null) return existing;
-
-        var package = await FindAsync(major, ct);
-        if (package is null)
-        {
-            Log.Warn($"Java {major}：没有可用的下载源");
-            return null;
-        }
-
-        Directory.CreateDirectory(Paths.RuntimeDir);
+        ct.ThrowIfCancellationRequested();
+        var existing = await Task.Run(() => JavaService.Pick(major), ct).ConfigureAwait(false);
+        if (existing != null) return existing;
+        var package = await FindAsync(major, ct).ConfigureAwait(false);
+        if (package == null) return null;
         Directory.CreateDirectory(Paths.CacheDir);
-
-        var zipPath = Path.Combine(Paths.CacheDir, package.Name);
-        var targetDir = Path.Combine(Paths.RuntimeDir, "java" + major);
-
-        long total = package.Size > 0 ? package.Size : 1;
-        long done = 0;
-
-        progress?.Invoke($"下载 Java {major}（{GameInstaller.FormatSize(package.Size)}）…", 0);
-
-        await Http.DownloadToFileAsync(package.Url, zipPath, n =>
-        {
-            done += n;
-            var frac = Math.Clamp((double)done / total, 0, 1);
-            progress?.Invoke($"下载 Java {major}：{GameInstaller.FormatSize(done)} / {GameInstaller.FormatSize(package.Size)}", frac * 0.9);
-        }, ct);
-
-        progress?.Invoke("解压 Java 运行时…", 0.92);
-
-        await Task.Run(() =>
-        {
-            if (Directory.Exists(targetDir)) Directory.Delete(targetDir, true);
-            Directory.CreateDirectory(targetDir);
-            ZipFile.ExtractToDirectory(zipPath, targetDir, overwriteFiles: true);
-        }, ct);
-
-        progress?.Invoke("检查 Java 运行时…", 0.98);
-
-        var home = FindJavaHome(targetDir);
-        if (home is null)
-        {
-            Log.Warn("Java 解压完成但没找到 bin/javaw.exe");
-            return null;
-        }
-
-        try { File.Delete(zipPath); } catch { }
-
-        JavaService.Detect(true);
-
-        var info = JavaService.Detect().FirstOrDefault(j =>
-            j.Home.Equals(home, StringComparison.OrdinalIgnoreCase)) ?? JavaService.Pick(major);
-
-        Log.Info($"Java {major} 已就绪：{info?.Home ?? home}");
-        return info;
-    }
-
-    /// <summary>在解压出来的目录里找 bin/javaw.exe 所在的那一层。</summary>
-    private static string? FindJavaHome(string root)
-    {
-        bool IsHome(string dir) =>
-            File.Exists(Path.Combine(dir, "bin", "javaw.exe")) ||
-            File.Exists(Path.Combine(dir, "bin", "java.exe"));
-
-        if (IsHome(root)) return root;
-
+        var archive = Path.Combine(Paths.CacheDir, $"java-{Guid.NewGuid():N}.zip");
         try
         {
-            foreach (var d in Directory.GetDirectories(root))
+            long done = 0;
+            await Http.DownloadToFileAsync(package.Url, archive, n =>
             {
-                if (IsHome(d)) return d;
-                foreach (var d2 in Directory.GetDirectories(d))
-                {
-                    if (IsHome(d2)) return d2;
-                    foreach (var d3 in Directory.GetDirectories(d2))
-                        if (IsHome(d3)) return d3;
-                }
-            }
+                var received = Interlocked.Add(ref done, n);
+                progress?.Invoke($"下载 Java {major}（{GameInstaller.FormatSize(received)} / {GameInstaller.FormatSize(package.Size)}）", Math.Clamp((double)received / package.Size, 0, 1) * 0.8);
+            }, ct).ConfigureAwait(false);
+            progress?.Invoke("校验 Java 发行包 SHA-256", 0.81);
+            var result = await InstallPackageAsync(package, archive, ct).ConfigureAwait(false);
+            progress?.Invoke(result.Label, 1);
+            return result;
         }
-        catch (Exception ex)
-        {
-            Log.Warn("查找 Java 目录失败：" + ex.Message);
-        }
+        finally { TryDelete(archive); TryDelete(archive + ".part"); }
+    }
 
-        return null;
+    internal static async Task<JavaInfo> InstallPackageAsync(JavaPackage package, string archive, CancellationToken ct)
+    {
+        if (!IsDigest(package.Sha256) || package.Major <= 0 || package.Size <= 0) throw new InvalidDataException("发行包缺少有效大小或 SHA-256。");
+        await using var stream = new FileStream(archive, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, true);
+        if (stream.Length != package.Size || !Convert.ToHexString(await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false)).Equals(package.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Java 包的大小或 SHA-256 与发行方不符。");
+        Directory.CreateDirectory(Paths.RuntimeDir);
+        var folder = $"java-{package.Major}-{package.Sha256!.ToLowerInvariant()}";
+        var destination = Path.Combine(Paths.RuntimeDir, folder);
+        JavaInfo? Registered()
+        {
+            var java = JavaService.Probe(JavaService.ReadRegistered(destination));
+            return java?.Major == package.Major && java.Arch == JavaService.Architecture ? java : null;
+        }
+        if (Registered() is { } prior) return prior;
+        var stage = Path.Combine(Paths.RuntimeDir, ".install-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stage);
+        try
+        {
+            stream.Position = 0;
+            using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+            foreach (var entry in zip.Entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                var name = entry.FullName.Replace('\\', '/');
+                if (name.StartsWith('/') || name.Contains(':') || name.Split('/').Any(s => s is ".." or "."))
+                    throw new InvalidDataException("Java 包含越界路径。");
+                var path = Path.GetFullPath(Path.Combine(stage, name));
+                if (!path.StartsWith(stage + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Java 包含越界路径。");
+                if (name.EndsWith('/')) { Directory.CreateDirectory(path); continue; }
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                using var input = entry.Open();
+                await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
+                await input.CopyToAsync(output, ct).ConfigureAwait(false);
+            }
+            var home = JavaService.Homes(stage, 4).Select(JavaService.Probe).FirstOrDefault(j => j?.Major == package.Major && j.Arch == JavaService.Architecture)?.Home;
+            if (home == null || !(home.Equals(stage, StringComparison.OrdinalIgnoreCase) || home.StartsWith(stage + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("解压后的 Java 主版本、架构或运行目录未通过实测。");
+            await File.WriteAllTextAsync(Path.Combine(stage, "java-home.txt"), Path.GetRelativePath(stage, home), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            try { Directory.Move(stage, destination); }
+            catch (IOException) when (Directory.Exists(destination) && Registered() != null) { }
+            var installed = Registered() ?? throw new InvalidDataException("Java 登记后复核失败；请检查运行时目录。");
+            JavaService.Detect(true);
+            return installed;
+        }
+        finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
+    }
+
+    private static void TryDelete(string file)
+    {
+        try { File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 }

@@ -9,7 +9,19 @@
     Title="XML Minecraft Launcher"
     mc:Ignorable="d">
 
-    <Grid x:Name="RootGrid" Background="{ThemeResource PaneBackgroundBrush}" SizeChanged="TitleBarLayout_SizeChanged">
+    <Grid x:Name="RootGrid" Background="{ThemeResource PaneBackgroundBrush}" SizeChanged="TitleBarLayout_SizeChanged"
+          KeyboardAcceleratorPlacementMode="Hidden">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="K" Modifiers="Control" Invoked="SearchShortcut_Invoked" />
+            <KeyboardAccelerator Key="Left" Modifiers="Menu" Invoked="BackShortcut_Invoked" />
+        </Grid.KeyboardAccelerators>
+        <FlyoutBase.AttachedFlyout>
+            <Flyout x:Name="CompactSearchFlyout" Placement="BottomEdgeAlignedLeft" Opened="CompactSearch_Opened">
+                <AutoSuggestBox x:Name="CompactSearchBox" Width="260" QueryIcon="Find" PlaceholderText="搜索页面和设置"
+                                AutomationProperties.Name="搜索页面和设置" AutomationProperties.AcceleratorKey="Ctrl+K"
+                                TextChanged="ShellSearch_TextChanged" QuerySubmitted="ShellSearch_QuerySubmitted" />
+            </Flyout>
+        </FlyoutBase.AttachedFlyout>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -24,7 +36,7 @@
                 <x:Double x:Key="TitleBarLeftPaddingWidth">0</x:Double>
                 <x:Double x:Key="TitleBarLeftHeaderPaddingWidth">2</x:Double>
                 <x:Double x:Key="TitleBarHeaderNegativeInsetPaddingWidth">2</x:Double>
-                <x:Double x:Key="TitleBarMinDragRegionWidth">0</x:Double>
+                <x:Double x:Key="TitleBarMinDragRegionWidth">32</x:Double>
                 <HorizontalAlignment x:Key="TitleBarContentHorizontalAlignment">Stretch</HorizontalAlignment>
                 <VerticalAlignment x:Key="TitleBarRightHeaderVerticalAlignment">Stretch</VerticalAlignment>
             </TitleBar.Resources>
@@ -34,11 +46,12 @@
                 </Grid>
             </TitleBar.LeftHeader>
             <TitleBar.Content>
-                <Canvas x:Name="TitleBarSearchHost" Height="48" MinWidth="316" SizeChanged="TitleBarLayout_SizeChanged">
+                <Canvas x:Name="TitleBarSearchHost" Height="48" MinWidth="96" SizeChanged="TitleBarLayout_SizeChanged">
                     <AutoSuggestBox x:Name="TitleBarSearchBox" Width="300" Height="32"
                                     Canvas.Top="8"
-                                    PlaceholderText="测试中(还没有功能，放在这里好看)" QueryIcon="Find"
-                                    AutomationProperties.Name="搜索（测试中）"/>
+                                    TextChanged="ShellSearch_TextChanged" QuerySubmitted="ShellSearch_QuerySubmitted"
+                                    PlaceholderText="搜索页面和设置" QueryIcon="Find"
+                                    AutomationProperties.Name="搜索页面和设置" AutomationProperties.AcceleratorKey="Ctrl+K"/>
                 </Canvas>
             </TitleBar.Content>
             <TitleBar.RightHeader>
@@ -46,14 +59,13 @@
                     <Button x:Name="TitleBarThemeButton" Width="46" Height="48" Padding="0"
                             Background="Transparent" BorderThickness="0" CornerRadius="0"
                             Click="ThemeButton_Click"
-                            ToolTipService.ToolTip="切换到深色主题"
                             AutomationProperties.Name="切换主题">
                         <FontIcon x:Name="TitleBarThemeIcon" Glyph="&#xE706;" FontSize="16" />
                     </Button>
                     <Button x:Name="TitleBarAccountButton" Width="46" Height="48" Padding="0"
                             Background="Transparent" BorderThickness="0" CornerRadius="0"
-                            Click="AccountButton_Click" ToolTipService.ToolTip="账户与皮肤"
-                            AutomationProperties.Name="账户与皮肤">
+                            Click="AccountButton_Click"
+                            AutomationProperties.Name="账户菜单">
                         <PersonPicture Width="30" Height="30"
                                        ProfilePicture="{x:Bind AvatarBrush.ImageSource, Mode=OneWay}"
                                        Initials="{x:Bind AvatarText.Text, Mode=OneWay}"
@@ -138,58 +150,12 @@
                 </ResourceDictionary>
             </NavigationView.Resources>
 
-            <NavigationView.MenuItems>
-                <NavigationViewItem Content="概览" Tag="overview">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE80F;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-                <NavigationViewItem Content="版本库" Tag="versions">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE8B7;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-                <NavigationViewItem Content="下载" Tag="downloads">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE896;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-                <NavigationViewItem Content="Mod 下载" Tag="mods">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE7B8;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-                <NavigationViewItem Content="联机" Tag="relay">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE704;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-                <NavigationViewItem Content="社区" Tag="community">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE8BD;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-
-                <NavigationViewItem Content="工具箱" Tag="tools">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE90F;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-
-                <NavigationViewItem Content="云存档" Tag="cloud">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE753;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-            </NavigationView.MenuItems>
-
-            <NavigationView.FooterMenuItems>
-                <NavigationViewItem Content="设置" Tag="settings">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE713;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-            </NavigationView.FooterMenuItems>
+            <NavigationView.PaneHeader>
+                <Button x:Name="PinPaneButton" Visibility="Collapsed" Padding="8,4" Click="PinPane_Click"
+                        AutomationProperties.Name="固定导航栏">
+                    <FontIcon Glyph="&#xE718;" FontSize="16" />
+                </Button>
+            </NavigationView.PaneHeader>
 
             <NavigationView.PaneFooter>
                 <Grid x:Name="AccountHost" Margin="4,4,4,10">
@@ -203,7 +169,7 @@
                         BorderThickness="0"
                         Click="AccountButton_Click"
                         CornerRadius="4"
-                        ToolTipService.ToolTip="账户与皮肤">
+                        AutomationProperties.Name="账户菜单">
                         <Grid x:Name="AccountGrid">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
@@ -256,7 +222,10 @@
 
             <!-- 内容层的背景和圆角由 NavigationView 自身绘制。 -->
             <!-- 可淘汰页面缓存最多 10 项；联机页沿用 Required 缓存维持会话。 -->
-            <Frame x:Name="ContentFrame" CacheSize="10" Background="Transparent" />
+            <Grid>
+                <Image x:Name="ContentWallpaper" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
+                <Frame x:Name="ContentFrame" CacheSize="10" Background="Transparent" />
+            </Grid>
         </NavigationView>
     </Grid>
 </Window>

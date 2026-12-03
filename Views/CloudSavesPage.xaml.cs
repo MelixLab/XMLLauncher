@@ -1,13 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
-using System.IO;
-using System.IO.Compression;
-using System.Linq;
-using System.Net.Http;
-using System.Net.Http.Headers;
-using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
+using LinxLauncher.Controls;
 using LinxLauncher.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -15,68 +6,55 @@ using Microsoft.UI.Xaml.Navigation;
 
 namespace LinxLauncher.Views;
 
-/// <summary>
-/// 云存档：配额、上传、下载、删除。
-///
-/// 上传的是「一个世界目录」打成 zip。同一个世界名在服务端只留一份，
-/// 再传会覆盖——所以上传前会明确提示，并且拒绝明显异常的存档
-/// （比如本地被删空了还照传，那等于把好的备份冲掉）。
-/// </summary>
 public sealed partial class CloudSavesPage : Page
 {
-    private List<CloudSave> _cloudSaves = new();
-    private long _quota;
-    private long _used;
-    private CancellationTokenSource _refreshCts = new();
-    private int _refreshVersion;
-    private bool _active;
-
-    private sealed class CloudSave
-    {
-        public long Id { get; set; }
-        public string World { get; set; } = "";
-        public string Version { get; set; } = "";
-        public long Size { get; set; }
-        public long UpdatedAt { get; set; }
-    }
+    private CancellationTokenSource? _page;
+    private CancellationTokenSource? _operation;
+    private XmlPrincipal? _owner;
+    private int _refresh;
 
     public CloudSavesPage()
     {
         InitializeComponent();
         Loaded += async (_, _) =>
         {
-            _refreshCts.Cancel();
-            _refreshCts.Dispose();
-            _refreshCts = new CancellationTokenSource();
-            _active = true;
-            // 缓存保留页面结构；每次进入仍重新读取当前账号的数据。
-            _cloudSaves.Clear();
-            _quota = _used = 0;
-            CloudSubtitle.Text = "把世界备份到服务器，换台机器也能接着玩。";
-            SaveList.Children.Clear();
-            QuotaText.Text = "";
-            QuotaBar.Value = 0;
-            EmptyHint.Visibility = Visibility.Visible;
+            Deactivate();
+            var page = _page = new();
+            LinxAccountService.PrincipalChanged += PrincipalChanged;
             FontService.Apply(this);
-            await RefreshAsync();
+            try
+            {
+                var notices = await Task.Run(() => { WorldTransferFiles.Reclaim(); return WorldRestoreService.RecoverAsync(page.Token); }, page.Token);
+                if (_page != page) return;
+                await RefreshAsync();
+                if (_page == page && notices.Count > 0 && _operation == null) CloudSubtitle.Text = string.Join("\n", notices);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { if (_page == page) CloudSubtitle.Text = ex.Message; }
         };
-        Unloaded += (_, _) => DeactivatePage();
+        Unloaded += (_, _) => Deactivate();
     }
 
-    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    protected override void OnNavigatedFrom(NavigationEventArgs e) { Deactivate(); base.OnNavigatedFrom(e); }
+
+    private void Deactivate()
     {
-        DeactivatePage();
-        base.OnNavigatedFrom(e);
+        LinxAccountService.PrincipalChanged -= PrincipalChanged;
+        _page?.Cancel();
+        _page?.Dispose();
+        _page = null;
+        _operation?.Cancel();
+        _operation = null;
+        _owner = null;
+        ++_refresh;
     }
 
-    private void DeactivatePage()
+    private void PrincipalChanged() => DispatcherQueue.TryEnqueue(async () =>
     {
-        _active = false;
-        ++_refreshVersion;
-        _refreshCts.Cancel();
-    }
-
-    private static void Toast(string msg, bool error = false) => MainWindow.Instance?.Toast(msg, error);
+        if (_page == null) return;
+        if (_owner != null && !LinxAccountService.IsCurrent(_owner)) _operation?.Cancel();
+        await RefreshAsync();
+    });
 
     private void CloudHeader_SizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -87,1104 +65,383 @@ public sealed partial class CloudSavesPage : Page
         SyncActions.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
     }
 
-    /* ==================== 数据 ==================== */
-
     private async Task RefreshAsync()
     {
-        if (!_active) return;
-        var token = _refreshCts.Token;
-        int request = ++_refreshVersion;
-        string viewer = LinxAccountService.DisplayName;
-        bool IsCurrentRequest() => _active && !token.IsCancellationRequested
-            && request == _refreshVersion && viewer == LinxAccountService.DisplayName;
-        if (!LinxAccountService.IsLoggedIn)
-        {
-            CloudSubtitle.Text = "先在左下角登录 XML 账号，才能用云存档。";
-            QuotaText.Text = "未登录";
-            SaveList.Children.Clear();
-            EmptyHint.Visibility = Visibility.Visible;
-            return;
-        }
-
+        if (_page == null) return;
+        var who = LinxAccountService.CapturePrincipal();
+        var token = _page.Token;
+        int request = ++_refresh;
+        SaveList.Children.Clear();
+        EmptyHint.Visibility = Visibility.Collapsed;
+        QuotaText.Text = "";
+        QuotaBar.Value = 0;
+        if (_operation == null) ShowBusy(false);
+        if (who == null) { CloudSubtitle.Text = "选择云存档操作后可登录 XML 账号。"; return; }
         try
         {
-            var (ok, doc, err) = await LinxAccountService.CallAsync(
-                "/api/cloud/saves", null, token, "GET");
-            using var response = doc;
-            if (!IsCurrentRequest()) return;
-
-            if (!ok || doc is null)
-            {
-                CloudSubtitle.Text = "读取失败：" + err;
-                return;
-            }
-
-            if (doc is not null)
-            {
-                var root = doc.RootElement;
-                var quota = root.TryGetProperty("quota", out var q) ? q.GetInt64() : 0;
-                var used = root.TryGetProperty("used", out var u) ? u.GetInt64() : 0;
-
-                UpdateQuota(quota, used);
-
-                _quota = quota;
-                _used = used;
-
-                var list = new List<CloudSave>();
-                if (root.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var it in items.EnumerateArray())
-                    {
-                        list.Add(new CloudSave
-                        {
-                            Id = it.GetProperty("id").GetInt64(),
-                            World = it.TryGetProperty("world", out var w) ? w.GetString() ?? "" : "",
-                            Version = it.TryGetProperty("version", out var v) ? v.GetString() ?? "" : "",
-                            Size = it.TryGetProperty("size", out var s) ? s.GetInt64() : 0,
-                            UpdatedAt = it.TryGetProperty("updated_at", out var t) ? t.GetInt64() : 0,
-                        });
-                    }
-                }
-
-                _cloudSaves = list;
-                RenderSaves(list);
-            }
+            var cloud = new WorldCloudService(who, token);
+            var list = await cloud.ListAsync();
+            cloud.Check();
+            if (request != _refresh) return;
+            if (_operation == null) CloudSubtitle.Text = $"XML 账号 · {who.UserName}";
+            QuotaText.Text = list.Quota > 0 ? $"可用 {Size(Math.Max(0, list.Quota - list.Used))} · 已用 {Size(list.Used)} / {Size(list.Quota)}" : "云空间配额未知";
+            QuotaBar.Value = list.Quota > 0 ? Math.Clamp(100.0 * list.Used / list.Quota, 0, 100) : 0;
+            EmptyHint.Visibility = list.Items.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            foreach (var revision in list.Items) Render(who, revision);
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            if (IsCurrentRequest()) CloudSubtitle.Text = "读取失败：" + ex.Message;
-        }
+        catch (Exception ex) { if (request == _refresh && !token.IsCancellationRequested) CloudSubtitle.Text = "读取云存档失败：" + ex.Message; }
     }
 
-    private void UpdateQuota(long quota, long used)
+    private void Render(XmlPrincipal owner, CloudWorldRevision save)
     {
-        if (quota <= 0)
+        var row = new Grid { Padding = new Thickness(16, 12, 16, 12), ColumnSpacing = 12, CornerRadius = new CornerRadius(8),
+            Background = ThemeService.Brush("CardBackgroundBrush"), BorderBrush = ThemeService.Brush("DividerBrush"), BorderThickness = new Thickness(1) };
+        row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        row.Children.Add(new StackPanel { Spacing = 3, Children = { Text(save.World), Text(RevisionText(save)) } });
+        var download = new Button { Content = "下载" };
+        var delete = new Button { Content = "删除" };
+        download.Click += async (_, _) => await RunAsync(c => DownloadAsync(c, save), owner);
+        delete.Click += async (_, _) => await RunAsync(async c =>
         {
-            QuotaText.Text = "还没有分配空间";
-            QuotaBar.Value = 0;
-            return;
-        }
-
-        var free = Math.Max(0, quota - used);
-        QuotaText.Text = $"还剩 {FormatSize(free)}（已用 {FormatSize(used)} / {FormatSize(quota)}）";
-        QuotaBar.Value = Math.Min(100, used * 100.0 / quota);
+            if (!await Confirm(c, "删除云端存档", $"XML 账号 {owner.UserName}\n{save.World}\n{RevisionText(save)}", "删除")) return null;
+            await c.DeleteAsync(save);
+            return "已删除云端存档。";
+        }, owner);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center, Children = { download, delete } };
+        Grid.SetColumn(actions, 1);
+        row.Children.Add(actions);
+        SaveList.Children.Add(row);
     }
 
-    private void RenderSaves(List<CloudSave> list)
+    private void ShowBusy(bool busy)
     {
-        SaveList.Children.Clear();
-        EmptyHint.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-
-        foreach (var s in list)
-        {
-            var card = new Grid
-            {
-                Padding = new Thickness(16, 12, 16, 12),
-                ColumnSpacing = 12,
-                Background = ThemeService.Brush("CardBackgroundBrush"),
-                BorderBrush = ThemeService.Brush("DividerBrush"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-            };
-            card.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            card.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var info = new StackPanel { Spacing = 3 };
-            info.Children.Add(new TextBlock
-            {
-                Text = s.World,
-                FontSize = 15,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                FontFamily = FontService.BodyFont,
-            });
-            info.Children.Add(new TextBlock
-            {
-                Text = $"{FormatSize(s.Size)} · {s.Version} · {FormatTime(s.UpdatedAt)}",
-                FontSize = 12.5,
-                FontFamily = FontService.BodyFont,
-                Foreground = ThemeService.Brush("SecondaryTextBrush"),
-            });
-            Grid.SetColumn(info, 0);
-            card.Children.Add(info);
-
-            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-
-            var down = new Button { Content = "下载" };
-            down.Click += async (_, _) => await DownloadAsync(s);
-            actions.Children.Add(down);
-
-            var del = new Button { Content = "删除" };
-            del.Click += async (_, _) => await DeleteAsync(s);
-            actions.Children.Add(del);
-
-            Grid.SetColumn(actions, 1);
-            card.Children.Add(actions);
-
-            SaveList.Children.Add(card);
-        }
+        foreach (var command in SyncActions.Children.OfType<Button>()) command.IsEnabled = !busy;
+        ProtectionButton.IsEnabled = SaveList.IsHitTestVisible = !busy;
+        UploadProgressPanel.Visibility = CancelButton.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        UploadBar.Value = 0;
+        UploadBar.IsIndeterminate = busy;
+        UploadText.Text = "";
     }
 
-    /* ==================== 上传 ==================== */
-
-    /// <summary>
-    /// 检查同步：把本地和云端摆在一起比。
-    ///
-    /// 关键点：本地原始文件大小和云端 zip 大小不是一回事，
-    /// 所以这里先把本地世界按同样方式压一遍再比，差多少才算得准。
-    /// </summary>
-    private async void SyncCheck_Click(object sender, RoutedEventArgs e)
+    private async Task RunAsync(Func<WorldCloudService, Task<string?>> action, XmlPrincipal? expected = null)
     {
-        if (!LinxAccountService.IsLoggedIn)
-        {
-            Toast("先登录 XML 账号。", error: true);
-            return;
-        }
-
-        var locals = FindWorlds();
-        if (locals.Count == 0)
-        {
-            Toast("本地没有存档。", error: true);
-            return;
-        }
-
-        SyncCheckButton.IsEnabled = false;
-        SyncCheckButton.Content = "检查中…";
-
+        var page = _page;
+        if (page == null || _operation != null) return;
+        using var op = CancellationTokenSource.CreateLinkedTokenSource(page.Token);
+        _operation = op;
+        ShowBusy(true);
+        string? message = null;
         try
         {
-            var marks = AppState.Settings;
-            var cloudByName = _cloudSaves.ToDictionary(s => s.World, StringComparer.OrdinalIgnoreCase);
-
-            var rows = new List<(string Name, string State, string Detail, (World World, long Zipped, long Mtime)? Local)>();
-
-            foreach (var w in locals)
-            {
-                var zipped = await Task.Run(() => EstimateZippedSize(w.Path));
-
-                long newest = 0;
-                foreach (var f in Directory.GetFiles(w.Path, "*", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        var t2 = new DateTimeOffset(new FileInfo(f).LastWriteTimeUtc).ToUnixTimeSeconds();
-                        if (t2 > newest) newest = t2;
-                    }
-                    catch { }
-                }
-
-                cloudByName.TryGetValue(w.Name, out var cloud);
-
-                // 没传过 → 要传
-                if (cloud is null)
-                {
-                    rows.Add((w.Name, "待上传", $"本地 {FormatSize(zipped)} · 云端还没有", (w, zipped, newest)));
-                    continue;
-                }
-
-                // 传过：看本地在上次上传之后有没有再改
-                var lastUpload = marks.LocalSyncMarks.TryGetValue(w.Name, out var lm) ? lm : 0;
-
-                if (lastUpload == 0)
-                {
-                    // 没有记录（老版本传的），按云端记录时间和本地文件时间粗判一次
-                    var changed = newest > cloud.UpdatedAt + 30;
-                    rows.Add((w.Name,
-                        changed ? "待上传" : "已同步",
-                        changed
-                            ? $"本地 {FormatSize(zipped)} · 云端 {FormatSize(cloud.Size)} · 本地可能改过"
-                            : $"本地 {FormatSize(zipped)} · 云端 {FormatSize(cloud.Size)}",
-                        (w, zipped, newest)));
-                }
-                else if (newest > lastUpload + 5)
-                {
-                    rows.Add((w.Name, "待上传",
-                        $"本地 {FormatSize(zipped)} · 云端 {FormatSize(cloud.Size)} · 上次同步后改过",
-                        (w, zipped, newest)));
-                }
-                else
-                {
-                    rows.Add((w.Name, "已同步",
-                        $"本地 {FormatSize(zipped)} · 云端 {FormatSize(cloud.Size)}",
-                        (w, zipped, newest)));
-                }
-            }
-
-            var need = rows.Where(r => r.State == "待上传").ToList();
-
-            var panel = new StackPanel { Spacing = 10, MaxWidth = 520 };
-
-            panel.Children.Add(new TextBlock
-            {
-                Text = need.Count == 0
-                    ? "都同步过了，没有要传的"
-                    : $"{need.Count} 个存档需要上传，{rows.Count - need.Count} 个已同步",
-                FontSize = 12.5,
-                FontFamily = FontService.BodyFont,
-            });
-
-            foreach (var r in rows.OrderByDescending(x => x.State == "待上传").ThenBy(x => x.Name))
-            {
-                var row = new Border
-                {
-                    Padding = new Thickness(12, 10, 12, 10),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(6),
-                    BorderBrush = ThemeService.Brush("DividerBrush"),
-                };
-
-                var g = new Grid { ColumnSpacing = 10 };
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var left = new StackPanel { Spacing = 3 };
-                left.Children.Add(new TextBlock
-                {
-                    Text = $"{r.Name}   {r.State}",
-                    FontSize = 14,
-                    FontFamily = FontService.BodyFont,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    TextWrapping = TextWrapping.Wrap,
-                });
-                left.Children.Add(new TextBlock
-                {
-                    Text = r.Detail,
-                    FontSize = 12,
-                    FontFamily = FontService.BodyFont,
-                    TextWrapping = TextWrapping.Wrap,
-                });
-                g.Children.Add(left);
-
-                if (r.State == "待上传")
-                {
-                    var up = new Button { Content = "上传", FontSize = 12 };
-                    var w = r.Local!.Value.World;
-                    up.Click += async (_, _) => await UploadWorldAsync(w);
-
-                    var act = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                    act.Children.Add(up);
-                    Grid.SetColumn(act, 1);
-                    g.Children.Add(act);
-                }
-
-                row.Child = g;
-                panel.Children.Add(row);
-            }
-
-            // 全部待上传的，给一个一键按钮
-            if (need.Count > 1)
-            {
-                var all = new Button
-                {
-                    Content = $"全部上传（{need.Count} 个）",
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                    Margin = new Thickness(0, 6, 0, 0),
-                };
-                all.Click += async (_, _) =>
-                {
-                    foreach (var r in need)
-                    {
-                        await UploadWorldAsync(r.Local!.Value.World);
-                    }
-                };
-                panel.Children.Add(all);
-            }
-
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = "同步状态",
-                Content = new ScrollViewer
-                {
-                    Content = panel,
-                    MaxHeight = 520,
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                },
-                CloseButtonText = "关闭",
-            };
-            FontService.ApplyToDialog(dialog);
-            await dialog.ShowAsync();
+            var who = LinxAccountService.CapturePrincipal();
+            if (expected != null && !LinxAccountService.IsCurrent(expected)) throw new IOException("列表所属账号已改变，请重新选择存档。");
+            who ??= await XmlAccountDialog.SignInAsync(XamlRoot, op.Token);
+            op.Token.ThrowIfCancellationRequested();
+            if (who == null) return;
+            _owner = who;
+            var cloud = new WorldCloudService(who, op.Token);
+            cloud.Check();
+            message = await action(cloud);
+            op.Token.ThrowIfCancellationRequested();
         }
+        catch (OperationCanceledException) { message = "操作已取消。"; }
+        catch (Exception ex) { message = ex.Message; }
         finally
         {
-            SyncCheckButton.IsEnabled = true;
-            SyncCheckButton.Content = "检查同步";
-        }
-    }
-
-    /// <summary>把某个世界压一遍，拿到压缩后的真实体积（和云端存的口径一致）。</summary>
-    private static long EstimateZippedSize(string worldPath)
-    {
-        try
-        {
-            var temp = Path.Combine(Path.GetTempPath(), $"linx-size-{Guid.NewGuid():N}.zip");
-            ZipFile.CreateFromDirectory(worldPath, temp, CompressionLevel.Fastest, includeBaseDirectory: false);
-            var size = new FileInfo(temp).Length;
-            try { File.Delete(temp); } catch { }
-            return size;
-        }
-        catch
-        {
-            return 0;
-        }
-    }
-
-    /// <summary>单个世界上传到云端（同步检查里直接点上传用）。</summary>
-    private async Task UploadWorldAsync(World world)
-    {
-        try
-        {
-            ResetUploadProgress();
-            CloudSubtitle.Text = "正在打包…";
-            var zip = await Task.Run(() => PackWorld(world));
-
-            CloudSubtitle.Text = "正在上传…";
-            var result = await UploadZipAsync(world.Name, zip, UpdateUploadProgress);
-
-            Toast(result.ok ? $"「{world.Name}」已上传" : "上传失败：" + result.error, error: !result.ok);
-            ResetUploadProgress();
-
-            // 先刷新，让 _cloudSaves 拿到刚上传的那条，再记同步标记。
-            // 反过来的话记录会找不到云端条目，下次检查就会误判成「云端有更新」。
-            await RefreshAsync();
-
-            if (result.ok)
+            if (_operation == op)
             {
-                var cloud = _cloudSaves.FirstOrDefault(x =>
-                    string.Equals(x.World, world.Name, StringComparison.OrdinalIgnoreCase));
-
-                var localMtime = 0L;
-                foreach (var f in Directory.GetFiles(world.Path, "*", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        var tt = new DateTimeOffset(new FileInfo(f).LastWriteTimeUtc).ToUnixTimeSeconds();
-                        if (tt > localMtime) localMtime = tt;
-                    }
-                    catch { }
-                }
-
-                AppState.Settings.LocalSyncMarks[world.Name] = localMtime;
-                if (cloud is not null) AppState.Settings.CloudSyncMarks[world.Name] = cloud.UpdatedAt;
-                SettingsService.Save();
+                var owner = _owner;
+                _owner = null;
+                _operation = null;
+                ShowBusy(false);
+                await RefreshAsync();
+                if (_page == page && _operation == null && (owner == null || LinxAccountService.IsCurrent(owner)) && message != null) CloudSubtitle.Text = message;
             }
         }
-        catch (Exception ex)
+    }
+
+    // 只重试未提交的操作。重新登录后按原服务和用户名核对，并再次展示已冻结的目标。
+    private async Task<(WorldCloudService Cloud, T Value)> WithLogin<T>(WorldCloudService c, Func<WorldCloudService, Task<T>> step, string? frozen = null)
+    {
+        try { return (c, await step(c)); }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Unauthorized)
         {
-            CloudSubtitle.Text = "上传失败：" + ex.Message;
-            Toast("上传失败：" + ex.Message, error: true);
+            c.Check();
+            if (!await Confirm(c, "重新登录 XML 账号", $"登录已过期：{c.Principal.UserName}\n{frozen}", "登录", false)) throw new OperationCanceledException();
+            _owner = null;
+            var renewed = await XmlAccountDialog.SignInAsync(XamlRoot, c.Token);
+            c.Token.ThrowIfCancellationRequested();
+            if (renewed == null || renewed.ServiceId != c.Principal.ServiceId || renewed.UserName != c.Principal.UserName)
+                throw new OperationCanceledException("原云操作已取消。");
+            _owner = renewed;
+            c = new WorldCloudService(renewed, c.Token);
+            if (frozen != null && !await Confirm(c, "继续原操作", frozen, "继续")) throw new OperationCanceledException();
+            return (c, await step(c));
         }
     }
 
-    /// <summary>
-    /// 从云端同步：把云端最新的一份拉下来覆盖本地。
-    /// 覆盖前把云端和本地的体积、时间都摆出来，让用户看清楚会丢什么。
-    /// </summary>
-    private async void SyncDown_Click(object sender, RoutedEventArgs e)
+    private static TextBlock Text(string value) => new() { Text = value, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontFamily = FontService.BodyFont };
+
+    private async Task<ContentDialogResult> Ask(WorldCloudService c, string title, object content, string primary, string? secondary = null, bool destructive = false)
     {
-        if (!LinxAccountService.IsLoggedIn)
-        {
-            Toast("先登录 XML 账号。", error: true);
-            return;
-        }
-
-        if (_cloudSaves.Count == 0)
-        {
-            Toast("云端还没有存档，先上传一份。", error: true);
-            return;
-        }
-
-        var picker = new ComboBox { Header = "要恢复哪个存档", MinWidth = 360 };
-        foreach (var s in _cloudSaves.OrderBy(x => x.World))
-            picker.Items.Add($"{s.World}   （{FormatSize(s.Size)} · {FormatTime(s.UpdatedAt)}）");
-        picker.SelectedIndex = 0;
-
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = "从云端同步",
-            Content = new StackPanel { Spacing = 12, Children = { picker } },
-            PrimaryButtonText = "查看差异",
-            CloseButtonText = "取消",
-        };
-        FontService.ApplyToDialog(dialog);
-
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-
-        var idx = picker.SelectedIndex;
-        if (idx < 0 || idx >= _cloudSaves.Count) return;
-
-        var save = _cloudSaves.OrderBy(x => x.World).ElementAt(idx);
-
-        // 找本地同名世界，算清楚差多少
-        var localWorld = FindWorlds().FirstOrDefault(w =>
-            string.Equals(w.Name, save.World, StringComparison.OrdinalIgnoreCase));
-
-        var localBytes = 0L;
-        if (localWorld is not null)
-        {
-            localBytes = Directory.GetFiles(localWorld.Path, "*", SearchOption.AllDirectories)
-                .Sum(f => { try { return new FileInfo(f).Length; } catch { return 0L; } });
-        }
-
-        var detail = new TextBlock
-        {
-            TextWrapping = TextWrapping.Wrap,
-            Text = localWorld is null
-                ? $"本地没有「{save.World}」，会新建一个。\n\n云端：{FormatSize(save.Size)} · {FormatTime(save.UpdatedAt)}"
-                : $"本地：{FormatSize(localBytes)} · {localWorld.SavedBy}\n"
-                  + $"云端：{FormatSize(save.Size)} · {FormatTime(save.UpdatedAt)}\n\n"
-                  + $"差 {(localBytes > save.Size ? "-" : "+")}{FormatSize(Math.Abs(localBytes - save.Size))}"
-                  + $"（本地{(localBytes > save.Size ? "更大" : "更小")}）",
-        };
-
-        var warn = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = localWorld is null ? "确认新建" : "确认覆盖本地",
-            Content = new StackPanel
-            {
-                Spacing = 10,
-                Children =
-                {
-                    detail,
-                    new TextBlock
-                    {
-                        TextWrapping = TextWrapping.Wrap,
-                        Text = localWorld is null
-                            ? "会把云端的存档写到本地 saves 目录。"
-                            : "本地这个世界的存档会被云端那份整个替换掉：进度、建筑、箱子全部丢失，没法撤销。",
-                    },
-                },
-            },
-            PrimaryButtonText = "确认同步",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-        };
-        FontService.ApplyToDialog(warn);
-
-        if (await warn.ShowAsync() != ContentDialogResult.Primary) return;
-
-        await DownloadAsync(save, skipConfirm: true);
+        c.Check();
+        var result = await Ask(c.Token, title, content, primary, secondary, destructive);
+        c.Check();
+        return result;
     }
 
-    private async void Upload_Click(object sender, RoutedEventArgs e)
+    private async Task<ContentDialogResult> Ask(CancellationToken token, string title, object content, string primary, string? secondary = null, bool destructive = false)
     {
-        if (!LinxAccountService.IsLoggedIn)
-        {
-            Toast("先登录 XML 账号。", error: true);
-            return;
-        }
-
-        var worlds = FindWorlds();
-        if (worlds.Count == 0)
-        {
-            Toast("没找到任何存档。先玩一局，或者检查游戏目录。", error: true);
-            return;
-        }
-
-        // 按版本分组：不同实例可能有同名世界，所以要先选版本
-        var byVersion = worlds
-            .GroupBy(w => w.Version)
-            .OrderBy(g => g.Key == "共享" ? 0 : 1)
-            .ThenBy(g => g.Key)
-            .ToList();
-
-        var versionBox = new ComboBox { Header = "版本实例", MinWidth = 320 };
-        foreach (var g in byVersion) versionBox.Items.Add(g.Key);
-        versionBox.SelectedIndex = 0;
-
-        var worldBox = new ComboBox { Header = "该实例下的存档", MinWidth = 320 };
-
-        void FillWorlds()
-        {
-            worldBox.Items.Clear();
-            var idx = versionBox.SelectedIndex;
-            if (idx < 0 || idx >= byVersion.Count) return;
-
-            foreach (var w in byVersion[idx].OrderBy(x => x.Name))
-                worldBox.Items.Add($"{w.Name}   （存档 {w.SavedBy}）");
-
-            if (worldBox.Items.Count > 0) worldBox.SelectedIndex = 0;
-        }
-
-        FillWorlds();
-        versionBox.SelectionChanged += (_, _) => FillWorlds();
-
-        var tip = new TextBlock
-        {
-            Text = "同一个世界在云端只保留一份，这次上传会覆盖旧的那份。",
-            FontSize = 12.5,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeService.Brush("SecondaryTextBrush"),
-        };
-
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = "上传存档",
-            Content = new StackPanel { Spacing = 12, Children = { versionBox, worldBox, tip } },
-            PrimaryButtonText = "上传",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        FontService.ApplyToDialog(dialog);
-
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-
-        var vi = versionBox.SelectedIndex;
-        var wi = worldBox.SelectedIndex;
-        if (vi < 0 || vi >= byVersion.Count) return;
-
-        var group = byVersion[vi].OrderBy(x => x.Name).ToList();
-        if (wi < 0 || wi >= group.Count) return;
-
-        var world = group[wi];
-
-        // 存档安全检查
-        var files = Directory.GetFiles(world.Path, "*", SearchOption.AllDirectories);
-        var total = files.Sum(f => { try { return new FileInfo(f).Length; } catch { return 0L; } });
-
-        if (files.Length < 3 || total < 4096)
-        {
-            var warn = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = "这个存档看起来不对",
-                Content = $"「{world.Version} · {world.Name}」只有 {files.Length} 个文件、{FormatSize(total)}。\n\n"
-                          + "如果本地存档刚被误删，现在上传会把云端那份好的覆盖掉。确认要传吗？",
-                PrimaryButtonText = "我确定要传",
-                CloseButtonText = "算了",
-            };
-            FontService.ApplyToDialog(warn);
-            if (await warn.ShowAsync() != ContentDialogResult.Primary) return;
-        }
-
-        // 先算清楚这次要占多少空间：新存档大小减去云端已有的那份。
-        // 等打包、上传完再报「空间不够」纯属浪费流量和时间。
-        var localBytes = Directory.GetFiles(world.Path, "*", SearchOption.AllDirectories)
-            .Sum(f => { try { return new FileInfo(f).Length; } catch { return 0L; } });
-
-        var existing = _cloudSaves.FirstOrDefault(s =>
-            string.Equals(s.World, world.Name, StringComparison.OrdinalIgnoreCase));
-
-        // 云端存的是 zip，本地是原始文件，用 0.92 估一下压缩率
-        var estimated = (long)(localBytes * 0.92);
-        var delta = estimated - (existing?.Size ?? 0);
-        var free = Math.Max(0, _quota - _used);
-
-        if (delta > free)
-        {
-            var detail = existing is null
-                ? $"要传 {FormatSize(estimated)}，但只剩 {FormatSize(free)} 可用。"
-                : $"这次要传 {FormatSize(estimated)}，云端已有 {FormatSize(existing.Size)}，"
-                  + $"净增 {FormatSize(Math.Max(0, delta))}，但只剩 {FormatSize(free)} 可用。";
-
-            CloudSubtitle.Text = "空间不够：" + detail;
-
-            Toast("空间不够 — " + detail, error: true);
-            return;
-        }
-
-        try
-        {
-            ResetUploadProgress();
-            CloudSubtitle.Text = "正在打包…";
-            var zip = await Task.Run(() => PackWorld(world));
-
-            CloudSubtitle.Text = "正在上传…";
-            var result = await UploadZipAsync(world.Name, zip, UpdateUploadProgress);
-
-            CloudSubtitle.Text = result.ok
-                ? $"已上传「{world.Version} · {world.Name}」（存档 {world.SavedBy}，{FormatSize(result.size)}）"
-                : "上传失败：" + result.error;
-
-            Toast(result.ok ? "云存档已更新" : "上传失败：" + result.error, error: !result.ok);
-            ResetUploadProgress();
-            await RefreshAsync();
-        }
-        catch (Exception ex)
-        {
-            CloudSubtitle.Text = "上传失败：" + ex.Message;
-        }
+        token.ThrowIfCancellationRequested();
+        var d = new ContentDialog { XamlRoot = XamlRoot, Title = title, Content = content, PrimaryButtonText = primary,
+            SecondaryButtonText = secondary ?? "", CloseButtonText = "取消", DefaultButton = destructive ? ContentDialogButton.Close : ContentDialogButton.Primary };
+        FontService.ApplyToDialog(d);
+        using var registration = token.Register(() => DispatcherQueue.TryEnqueue(() => d.Hide()));
+        var result = await d.ShowAsync();
+        token.ThrowIfCancellationRequested();
+        return result;
     }
 
-    private sealed record World(string Name, string Path, string Version, string SavedBy);
+    private async Task<bool> Confirm(WorldCloudService c, string title, string details, string action, bool destructive = true) =>
+        await Ask(c, title, Text(details), action, destructive: destructive) == ContentDialogResult.Primary;
 
-    /// <summary>
-    /// 扫所有版本实例的存档：全局的 saves/ 加上每个隔离实例的 versions/&lt;id&gt;/saves。
-    /// 这样上传时能看到「这个存档属于哪个版本」。
-    /// </summary>
-    private static List<World> FindWorlds()
+    private static ComboBox Choices(string header, IEnumerable<string> choices)
     {
-        // 版本列表可能还没初始化，先刷一次再扫
-        if (AppState.Installed.Count == 0)
-        {
-            try { AppState.RefreshInstalled(); } catch { }
-        }
-
-        // 按「世界目录的绝对路径」去重。
-        // 没开隔离的版本全都指向同一个全局 saves，所以装了几个版本，
-        // 同一个世界就会被扫到几次——不去重的话列表里会出现好几行一样的。
-        var found = new Dictionary<string, (string Dir, string Label)>(StringComparer.OrdinalIgnoreCase);
-
-        void Scan(string root, string version)
-        {
-            try
-            {
-                if (!Directory.Exists(root)) return;
-
-                foreach (var dir in Directory.GetDirectories(root))
-                {
-                    if (!File.Exists(Path.Combine(dir, "level.dat"))) continue;
-
-                    var key = Path.GetFullPath(dir);
-
-                    if (found.TryGetValue(key, out var exist))
-                    {
-                        // 已经被别的版本扫过了：只合并标签，不再加一行
-                        found[key] = (exist.Dir, MergeLabel(exist.Label, version));
-                        continue;
-                    }
-
-                    found[key] = (dir, version);
-                }
-            }
-            catch { }
-        }
-
-        // 每个已安装版本都扫一遍：开了隔离的用自己目录，没开的用全局 saves。
-        var scannedAll = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var ver in AppState.Installed)
-        {
-            var inst = AppState.Settings.Instances.TryGetValue(ver.Id, out var i) ? i : null;
-
-            var isIsolated = inst?.Isolated == true;
-
-            var savesRoot = isIsolated
-                ? Path.Combine(Paths.VersionDir(ver.Id), "saves")
-                : Path.Combine(Paths.GameDir, "saves");
-
-            // 没开隔离的版本用的是同一个全局 saves，标出来免得以为有几个独立存档
-            var label = isIsolated ? ver.Id : ver.Id + "（共享）";
-            Scan(savesRoot, label);
-            scannedAll.Add(savesRoot);
-        }
-
-        // 没装版本、但存档目录里有东西的情况，兜一底
-        var globalSaves = Path.Combine(Paths.GameDir, "saves");
-        if (!scannedAll.Contains(globalSaves))
-            Scan(globalSaves, "共享");
-
-        var list = new List<World>();
-
-        foreach (var (dir, label) in found.Values)
-        {
-            // 读存档自己记录的版本：高版本存档在低版本打开会损坏，
-            // 列表上得标出来，不然用户不知道这世界还能不能用当前版本进。
-            var levelDat = Path.Combine(dir, "level.dat");
-            var saved = LevelDatReader.Read(levelDat)?.Version ?? "";
-            if (string.IsNullOrEmpty(saved)) saved = "未知";
-
-            list.Add(new World(Path.GetFileName(dir), dir, label, saved));
-        }
-
-        // 按名字排一下，多个版本共存时顺序才稳定
-        list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
-        return list;
+        var box = new ComboBox { Header = header, HorizontalAlignment = HorizontalAlignment.Stretch, MaxWidth = 460 };
+        foreach (string item in choices) box.Items.Add(item);
+        if (box.Items.Count > 0) box.SelectedIndex = 0;
+        return box;
     }
 
-    /// <summary>
-    /// 合并两个版本标签。多个版本共用同一个 saves 目录时，
-    /// 全都标成「共享」就够了——写成一长串版本号反而看不清。
-    /// </summary>
-    private static string MergeLabel(string a, string b)
+    private async void SyncDown_Click(object sender, RoutedEventArgs e) => await RunAsync(async c =>
     {
-        if (a.Contains("共享") || b.Contains("共享")) return "共享";
-        if (a == b) return a;
-        return a + " / " + b;
-    }
+        (c, var listing) = await WithLogin(c, current => current.ListAsync());
+        var list = listing.Items.OrderBy(s => s.World).ToArray();
+        if (list.Length == 0) return "云端还没有存档。";
+        var choose = Choices("云存档", list.Select(s => $"{s.World} · {RevisionText(s)}"));
+        if (await Ask(c, "从云端同步", choose, "选择目标") != ContentDialogResult.Primary) return null;
+        return await DownloadAsync(c, list[choose.SelectedIndex]);
+    });
 
-    /// <summary>
-    /// 打包世界目录。跳过可执行文件和明显不是存档的东西，
-    /// 免得用户往里面塞了奇怪文件被传到云端。
-    /// </summary>
-    private static string PackWorld(World world)
+    private async Task<string?> DownloadAsync(WorldCloudService c, CloudWorldRevision revision)
     {
-        var tmp = Path.Combine(Path.GetTempPath(), $"linx-cloud-{Guid.NewGuid():N}.zip");
-
-        using var zip = ZipFile.Open(tmp, ZipArchiveMode.Create);
-
-        foreach (var file in Directory.GetFiles(world.Path, "*", SearchOption.AllDirectories))
-        {
-            var rel = Path.GetRelativePath(world.Path, file).Replace('\\', '/');
-
-            // 过滤：这些不传
-            if (rel.StartsWith("session.lock", StringComparison.OrdinalIgnoreCase)) continue;
-            if (rel.Contains("/.cache/")) continue;
-
-            var ext = Path.GetExtension(file).ToLowerInvariant();
-            if (ext is ".exe" or ".dll" or ".bat" or ".cmd" or ".ps1" or ".vbs"
-                or ".scr" or ".msi" or ".com" or ".jar" or ".sh") continue;
-
-            try
-            {
-                var entry = zip.CreateEntry(rel, CompressionLevel.Optimal);
-                using var src = File.OpenRead(file);
-                using var dst = entry.Open();
-                src.CopyTo(dst);
-            }
-            catch { }
-        }
-
-        return tmp;
-    }
-
-    private static async Task<(bool ok, long size, string error)> UploadZipAsync(
-        string world, string zipPath, Action<double, long, long>? onProgress = null)
-    {
-        try
-        {
-            var size = new FileInfo(zipPath).Length;
-
-            using var form = new MultipartFormDataContent();
-            var bytes = await File.ReadAllBytesAsync(zipPath);
-
-            // 用带进度的 content，才能算速度和剩余时间
-            var fileContent = new ProgressByteContent(bytes, (sent) => onProgress?.Invoke(
-                size > 0 ? (double)sent / size : 0, sent, size));
-
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
-            form.Add(fileContent, "file", $"{world}.zip");
-            form.Add(new StringContent(world), "world");
-            form.Add(new StringContent(AppState.Current?.Id ?? ""), "version");
-            form.Add(new StringContent(""), "mods_hash");
-
-            var url = RemoteService.BaseUrl + "/api/cloud/saves";
-            using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = form };
-            var token = AppState.Settings.ServerToken;
-            if (!string.IsNullOrEmpty(token))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-
-            using var resp = await Http.Client.SendAsync(req);
-            var text = await resp.Content.ReadAsStringAsync();
-
-            try { File.Delete(zipPath); } catch { }
-
-            if (!resp.IsSuccessStatusCode)
-            {
-                try
-                {
-                    using var doc = JsonDocument.Parse(text);
-                    var e = doc.RootElement.TryGetProperty("error", out var er) ? er.GetString() : text;
-                    return (false, size, e ?? "上传失败");
-                }
-                catch
-                {
-                    return (false, size, $"HTTP {(int)resp.StatusCode}");
-                }
-            }
-
-            return (true, size, "");
-        }
-        catch (Exception ex)
-        {
-            return (false, 0, ex.Message);
-        }
-    }
-
-    /// <summary>把字节数组分块写出去，每块回调一次进度。</summary>
-    private sealed class ProgressByteContent : HttpContent
-    {
-        private readonly byte[] _data;
-        private readonly Action<long> _onSent;
-
-        public ProgressByteContent(byte[] data, Action<long> onSent)
-        {
-            _data = data;
-            _onSent = onSent;
-        }
-
-        protected override async Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context)
-        {
-            const int chunk = 64 * 1024;
-            var sent = 0;
-
-            while (sent < _data.Length)
-            {
-                var n = Math.Min(chunk, _data.Length - sent);
-                await stream.WriteAsync(_data.AsMemory(sent, n));
-                sent += n;
-                _onSent(sent);
-            }
-        }
-
-        protected override bool TryComputeLength(out long length)
-        {
-            length = _data.Length;
-            return true;
-        }
-    }
-
-    /* ==================== 进度显示 ==================== */
-
-    private DateTime _uploadStart;
-    private long _lastSent;
-
-    private void UpdateUploadProgress(double fraction, long sent, long total)
-    {
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            UploadProgressPanel.Visibility = Visibility.Visible;
-            UploadBar.Value = Math.Clamp(fraction * 100, 0, 100);
-
-            if (_uploadStart == default)
-            {
-                _uploadStart = DateTime.Now;
-                _lastSent = 0;
-            }
-
-            var elapsed = (DateTime.Now - _uploadStart).TotalSeconds;
-            if (elapsed < 0.2 || sent <= _lastSent) return;
-
-            var speed = sent / elapsed;   // 字节/秒
-            var remain = speed > 0 ? (total - sent) / speed : 0;
-
-            UploadText.Text = $"{FormatSize(sent)} / {FormatSize(total)}"
-                              + $" · {FormatSize((long)speed)}/s"
-                              + $" · 还剩 {FormatDuration(remain)}";
-
-            _lastSent = sent;
-        });
-    }
-
-    private void ResetUploadProgress()
-    {
-        _uploadStart = default;
-        _lastSent = 0;
-
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            UploadBar.Value = 0;
-            UploadText.Text = "";
-            UploadProgressPanel.Visibility = Visibility.Collapsed;
-        });
-    }
-
-    private static string FormatDuration(double seconds)
-    {
-        if (seconds <= 0 || double.IsNaN(seconds) || double.IsInfinity(seconds)) return "—";
-        if (seconds < 60) return $"{seconds:F0} 秒";
-        if (seconds < 3600) return $"{seconds / 60:F0} 分 {seconds % 60:F0} 秒";
-
-        return $"{seconds / 3600:F1} 小时";
-    }
-
-    /* ==================== 下载 / 删除 ==================== */
-
-    private async Task DownloadAsync(CloudSave save, bool skipConfirm = false)
-    {
-        if (skipConfirm)
-        {
-            // 调用方（从云端同步）已经详细确认过了，直接走覆盖
-            await DoDownloadAsync(save, Path.Combine(Paths.GameDir, "saves", save.World), overwriteLocal: true);
-            return;
-        }
-
-        // 先问清楚往哪放：覆盖本地，还是另存到别的文件夹
-        var ask = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = $"从云端恢复「{save.World}」",
-            Content = new TextBlock
-            {
-                TextWrapping = TextWrapping.Wrap,
-                Text = $"云端这份是 {FormatSize(save.Size)}，{FormatTime(save.UpdatedAt)} 更新的。\n\n"
-                       + "覆盖本地会把这个世界的本地存档换成云端的，本地所有修改都会丢失，且没法撤销。",
-            },
-            PrimaryButtonText = "覆盖本地",
-            SecondaryButtonText = "另存为…",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-        };
-        FontService.ApplyToDialog(ask);
-
-        var choice = await ask.ShowAsync();
-        if (choice == ContentDialogResult.None) return;
-
-        string? target = null;
-
-        if (choice == ContentDialogResult.Primary)
-        {
-            // 覆盖本地：写到全局 saves 下同名目录
-            target = Path.Combine(Paths.GameDir, "saves", save.World);
-
-            if (Directory.Exists(target))
-            {
-                var confirm = new ContentDialog
-                {
-                    XamlRoot = XamlRoot,
-                    Title = "确认覆盖",
-                    Content = new TextBlock
-                    {
-                        TextWrapping = TextWrapping.Wrap,
-                        Text = $"本地已经有一个「{save.World}」：\n{target}\n\n"
-                               + "它会被整个替换掉，里面的进度、建筑、箱子全部丢失。真的要覆盖吗？",
-                    },
-                    PrimaryButtonText = "覆盖本地存档",
-                    CloseButtonText = "算了",
-                    DefaultButton = ContentDialogButton.Close,
-                };
-                FontService.ApplyToDialog(confirm);
-                if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
-            }
-        }
-        else
+        (c, _) = await WithLogin(c, async current => { await current.VerifyAsync(revision); return true; }, RevisionText(revision));
+        var roots = await Task.Run(WorldRestoreService.Roots, c.Token);
+        var choose = Choices("目标实例与物理位置", roots.Select(r => $"{r.Label} · {r.Parent}").Append("选择其他文件夹…"));
+        if (await Ask(c, $"恢复「{revision.World}」", choose, "下一步") != ContentDialogResult.Primary) return null;
+        WorldRoot root;
+        if (choose.SelectedIndex == roots.Count)
         {
             var picker = new Windows.Storage.Pickers.FolderPicker();
             WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance));
             picker.FileTypeFilter.Add("*");
-
             var folder = await picker.PickSingleFolderAsync();
-            if (folder is null) return;
-
-            target = Path.Combine(folder.Path, save.World);
-        }
-
-        if (target is null) return;
-
-        await DoDownloadAsync(save, target, choice == ContentDialogResult.Primary);
-    }
-
-    /// <summary>
-    /// 真正下载并解压。overwriteLocal 为 true 时先删掉本地目录再解压，
-    /// 避免新旧文件混在一起。
-    /// </summary>
-    private async Task DoDownloadAsync(CloudSave save, string target, bool overwriteLocal)
-    {
-        try
-        {
-            ResetUploadProgress();
-            CloudSubtitle.Text = "正在下载…";
-
-            var url = RemoteService.BaseUrl + $"/api/cloud/saves/{save.Id}/download";
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            var token = AppState.Settings.ServerToken;
-            if (!string.IsNullOrEmpty(token))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-
-            using var resp = await Http.Client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
-            if (!resp.IsSuccessStatusCode)
+            c.Check();
+            if (folder == null) return null;
+            var physical = RootAccess.Inspect(folder.Path);
+            if (physical.Status != RootStatus.Available) throw new IOException("所选目录不可用。");
+            var registered = roots.FirstOrDefault(r => RootAccess.Inspect(r.Parent).PhysicalKey == physical.PhysicalKey);
+            if (registered == null)
             {
-                CloudSubtitle.Text = "下载失败：HTTP " + (int)resp.StatusCode;
-                Toast("下载失败：HTTP " + (int)resp.StatusCode, error: true);
-                return;
-            }
-
-            var zipPath = Path.Combine(Path.GetTempPath(), $"linx-restore-{Guid.NewGuid():N}.zip");
-
-            // 下载也报进度，大存档不至于干等
-            var total = resp.Content.Headers.ContentLength ?? 0;
-            await using (var fs = File.Create(zipPath))
-            await using (var src = await resp.Content.ReadAsStreamAsync())
-            {
-                var buffer = new byte[64 * 1024];
-                long got = 0;
-                var started = DateTime.Now;
-
-                while (true)
+                var appKey = RootAccess.Inspect(Paths.AppData).PhysicalKey;
+                for (string? dir = physical.FullPath; dir != null; dir = Path.GetDirectoryName(dir))
                 {
-                    var n = await src.ReadAsync(buffer);
-                    if (n <= 0) break;
-
-                    await fs.WriteAsync(buffer.AsMemory(0, n));
-                    got += n;
-
-                    var elapsed = (DateTime.Now - started).TotalSeconds;
-                    if (elapsed > 0.2 && total > 0)
-                    {
-                        var speed = got / elapsed;
-                        var remain = speed > 0 ? (total - got) / speed : 0;
-                        CloudSubtitle.Text = $"正在下载 {FormatSize(got)} / {FormatSize(total)}"
-                                             + $" · {FormatSize((long)speed)}/s"
-                                             + $" · 还剩 {FormatDuration(remain)}";
-                    }
+                    var key = RootAccess.Inspect(dir).PhysicalKey;
+                    if (roots.Any(r => r.Root.PhysicalKey == key) || key == appKey)
+                        throw new IOException("此目录属于已有实例或启动器。请选择已登记的存档目录或独立文件夹。");
                 }
             }
-
-            // 覆盖本地时先整个删掉
-            if (overwriteLocal && Directory.Exists(target))
-                Directory.Delete(target, recursive: true);
-
-            Directory.CreateDirectory(target);
-            ZipFile.ExtractToDirectory(zipPath, target, overwriteFiles: true);
-            File.Delete(zipPath);
-
-            CloudSubtitle.Text = overwriteLocal
-                ? $"已用云端版本覆盖本地「{save.World}」"
-                : $"已恢复到 {target}";
-
-            Toast(overwriteLocal ? "本地存档已还原为云端版本" : "存档已解压到选择的目录");
-            await RefreshAsync();
+            root = registered ?? new WorldRoot(physical, [], true);
         }
-        catch (Exception ex)
+        else root = roots[choose.SelectedIndex];
+        IReadOnlyList<LocalWorld> worlds = root.External ? [] : await Task.Run(() => WorldRestoreService.Worlds(root), c.Token);
+        var name = new TextBox { Header = "另存为", Text = WorldRestoreService.CopyName(root, revision.World) };
+        var local = Choices("覆盖已有世界", worlds.Select(w => $"{w.Name} · {w.Info?.Version}"));
+        int match = worlds.ToList().FindIndex(w => w.Name.Equals(revision.World, StringComparison.OrdinalIgnoreCase));
+        local.SelectedIndex = match;
+        var panel = new StackPanel { Spacing = 10, Children = { Text(root.Parent), name } };
+        if (worlds.Count > 0) panel.Children.Add(local);
+        var mode = await Ask(c, "选择恢复方式", panel, "另存为新世界", worlds.Count > 0 ? "选择覆盖" : null);
+        if (mode == ContentDialogResult.None) return null;
+        LocalWorld? old = null;
+        if (mode == ContentDialogResult.Secondary)
         {
-            CloudSubtitle.Text = "下载失败：" + ex.Message;
-            Toast("下载失败：" + ex.Message, error: true);
+            if (local.SelectedIndex < 0) throw new IOException("请选择要覆盖的世界。");
+            old = worlds[local.SelectedIndex];
+            if (!WorldArchive.SupportsGameLock(old.Path, old.Info))
+            {
+                if (!await Confirm(c, "这个世界无法验证原位覆盖", $"可另存到 {Path.Combine(root.Parent, name.Text)}", "改为另存", false)) return null;
+                old = null;
+            }
         }
+        var leaf = old?.Name ?? name.Text;
+        RestoreTarget target;
+        using (await root.Lock(c.Token))
+            target = await Task.Run(() => WorldRestoreService.Freeze(root, leaf, old, c.Token), c.Token);
+        var details = $"XML 账号 {c.Principal.UserName}\n云存档 {revision.World} · {RevisionText(revision)}\n\n{root.Label}\n{target.Path}";
+        if (old != null) details += $"\n\n本地展开 {Size(target.Before!.Bytes)} · {target.Before.Files} 个文件\n覆盖前保护副本将保存在 {WorldRestoreService.Store}。";
+        if (!await Confirm(c, old == null ? "确认另存" : "保护并覆盖世界", details, old == null ? "下载副本" : "保护并覆盖", old != null)) return null;
+        using var lease = await root.Lock(c.Token);
+        c.Check();
+        (c, _) = await WithLogin(c, async current => { await current.VerifyAsync(revision); return true; }, details);
+        WorldRestoreService.OutsideWorld(WorldRestoreService.Store, root);
+        using var transfer = new WorldTransferFiles();
+        CloudSubtitle.Text = "正在下载云存档…";
+        (c, _) = await WithLogin(c, async current => { await current.DownloadAsync(revision, transfer.Archive, Progress(current)); return true; }, details);
+        c.Check();
+        CloudSubtitle.Text = "正在校验并恢复世界…";
+        (c, var result) = await WithLogin(c, current => Task.Run(() => WorldRestoreService.RestoreAsync(target, transfer.Archive,
+            () => current.VerifyAsync(revision), current.Check, current.Token, commitIfCurrent: current.Commit), current.Token), details);
+        c.Check();
+        try { c.Mark(result.WorldId, revision, result.Snapshot.Digest); }
+        catch (IOException ex) { return $"世界已恢复到 {result.Path}。同步记录待核对：{ex.Message}\n{result.Protection}"; }
+        return $"已恢复到 {result.Path}" + (result.Protection == null ? "" : $"\n覆盖前保护副本：{result.Protection}");
     }
 
-    private async Task DeleteAsync(CloudSave save)
+    private async void Upload_Click(object sender, RoutedEventArgs e) => await RunAsync(c => ChooseUpload(c, false));
+    private async void SyncCheck_Click(object sender, RoutedEventArgs e) => await RunAsync(c => ChooseUpload(c, true));
+
+    private async Task<string?> ChooseUpload(WorldCloudService c, bool compare)
     {
-        var ask = new ContentDialog
+        (c, var list) = await WithLogin(c, current => current.ListAsync());
+        var worlds = await Task.Run(() => WorldRestoreService.Roots().SelectMany(WorldRestoreService.Worlds).ToArray(), c.Token);
+        if (worlds.Length == 0) return "已登记实例中没有本地世界。";
+        var labels = new List<string>();
+        var candidates = new List<LocalWorld>();
+        foreach (var world in worlds)
         {
-            XamlRoot = XamlRoot,
-            Title = "删除云端存档",
-            Content = $"「{save.World}」的云端副本会被删掉，没法恢复。确定吗？",
-            PrimaryButtonText = "删除",
-            CloseButtonText = "取消",
-        };
-        FontService.ApplyToDialog(ask);
+            string label = $"{world.Name} · {world.Root.Label} · {world.Path}";
+            if (compare)
+            {
+                try
+                {
+                    using var lease = await world.Root.Lock(c.Token);
+                    var snapshot = await Task.Run(() => WorldRestoreService.Freeze(world.Root, world.Name, world, c.Token), c.Token);
+                    var state = c.State(world, list, snapshot.Before!.Digest);
+                    if (state is "本地已更改" or "尚无共同修订") candidates.Add(world);
+                    label = state + " · " + label;
+                }
+                catch (IOException ex) { label = $"待核对（{ex.Message}） · {label}"; }
+            }
+            labels.Add(label);
+        }
+        var choose = Choices("本地世界与位置", labels);
+        var action = await Ask(c, compare ? "检查同步" : "上传存档", choose, "查看上传内容",
+            candidates.Count > 1 ? $"逐项上传（{candidates.Count}）" : null);
+        if (action == ContentDialogResult.None) return null;
+        if (action == ContentDialogResult.Secondary)
+        {
+            int completed = 0;
+            foreach (var candidate in candidates)
+            {
+                c.Check();
+                if (await UploadAsync(c, candidate, list) == null) break;
+                completed++;
+            }
+            return $"已核对 {completed} / {candidates.Count} 个上传结果。";
+        }
+        return await UploadAsync(c, worlds[choose.SelectedIndex], list);
+    }
 
-        if (await ask.ShowAsync() != ContentDialogResult.Primary) return;
-
+    private async Task<string?> UploadAsync(WorldCloudService c, LocalWorld world, CloudWorldList list)
+    {
+        var prior = list.Named(world.Name);
+        using var lease = await world.Root.Lock(c.Token);
+        using var hold = WorldArchive.HoldStopped(world.Path);
+        if (RootAccess.Inspect(world.Path).PhysicalKey != world.Key) throw new IOException("来源世界已更换，请重新选择。");
+        WorldRestoreService.OutsideWorld(WorldRestoreService.Store, world.Root);
+        using var transfer = new WorldTransferFiles();
+        CloudSubtitle.Text = "正在校验本地归档…";
+        var snapshot = await Task.Run(() =>
+        {
+            var before = WorldArchive.Inspect(world.Path, c.Token);
+            return WorldArchive.Create(world.Path, transfer.Archive, before, true, c.Token);
+        }, c.Token);
+        var versions = world.Root.Instances.ToArray();
+        var choice = Choices("上传关联实例", versions.Select(v => $"{v.DisplayName} · {v.VersionId}"));
+        var details = $"XML 账号 {c.Principal.UserName}\n{world.Path}\n{snapshot.Files} 个文件 · 上传 {Size(new FileInfo(transfer.Archive).Length)}\n" +
+            (prior == null ? "将在云端新建同名存档。" : $"将替换云存档 {prior.World} · {RevisionText(prior)}");
+        if (snapshot.Files < 3 || snapshot.Bytes < 4096) details += "\n本地文件很少，请确认世界进度完整。";
+        var panel = new StackPanel { Spacing = 10, Children = { Text(details), choice } };
+        if (await Ask(c, "确认上传存档", panel, "上传", destructive: prior != null) != ContentDialogResult.Primary) return null;
+        string version = versions[choice.SelectedIndex].VersionId;
+        details += $"\n上传版本：{version}";
+        if (await Task.Run(() => WorldArchive.Inspect(world.Path, c.Token), c.Token) != snapshot) throw new IOException("打包后本地世界已变化。");
+        CloudSubtitle.Text = "正在上传…";
+        world.Root.Validate();
+        (c, _) = await WithLogin(c, async current => { await current.UploadAsync(world.Name, version, transfer.Archive, prior, Progress(current)); return true; }, details);
+        c.Check();
+        CloudSubtitle.Text = "上传已发送，正在读回云端副本…";
         try
         {
-            var (ok, _, err) = await LinxAccountService.CallAsync(
-                $"/api/cloud/saves/{save.Id}", null, default, "DELETE");
-
-            if (!ok)
-            {
-                Toast("删除失败：" + err);
-                return;
-            }
-
-            Toast("已删除");
-            await RefreshAsync();
+            var remote = (await c.ListAsync()).Named(world.Name) ?? throw new IOException("云端尚未返回新记录。");
+            await c.DownloadAsync(remote, transfer.Readback);
+            if (await Task.Run(() => WorldArchive.Read(transfer.Readback, null, c.Token), c.Token) != snapshot) throw new IOException("云端副本与所传快照不符。");
+            await c.VerifyAsync(remote);
+            world.Root.Validate();
+            c.Mark(world.WorldId, remote, snapshot.Digest);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException) { throw new IOException("上传已发送，云端结果待核对：" + ex.Message, ex); }
+        return $"已上传并读回「{world.Name}」。";
+    }
+
+    private async void Protection_Click(object sender, RoutedEventArgs e)
+    {
+        if (_page == null || _operation != null) return;
+        using var op = CancellationTokenSource.CreateLinkedTokenSource(_page.Token);
+        _operation = op;
+        ShowBusy(true);
+        string? outcome = null;
+        try
         {
-            Toast("删除失败：" + ex.Message);
+            var backups = await Task.Run(WorldRestoreService.Protections, op.Token);
+            if (backups.Count == 0) { outcome = "尚无覆盖前保护副本。"; return; }
+            var choose = Choices("保护副本", backups.Select(b => $"{b.Name} · {b.Created.ToLocalTime():yyyy-MM-dd HH:mm:ss} · {b.OriginalRoot}"));
+            if (await Ask(op.Token, "恢复保护副本", choose, "选择目标") != ContentDialogResult.Primary) return;
+            var backup = backups[choose.SelectedIndex];
+            var roots = await Task.Run(WorldRestoreService.Roots, op.Token);
+            if (roots.Count == 0) { outcome = $"请先连接实例目录。保护归档位于 {backup.Archive}"; return; }
+            var picker = Choices("目标实例与位置", roots.Select(r => $"{r.Label} · {r.Parent}"));
+            picker.SelectedIndex = roots.ToList().FindIndex(r => r.Root.PhysicalKey == backup.RootKey);
+            if (await Ask(op.Token, "将原世界恢复为独立副本", picker, "下一步") != ContentDialogResult.Primary || picker.SelectedIndex < 0) return;
+            var root = roots[picker.SelectedIndex];
+            using var lease = await root.Lock(op.Token);
+            var name = WorldRestoreService.CopyName(root, backup.Name);
+            var target = WorldRestoreService.Freeze(root, name, null, op.Token);
+            if (await Ask(op.Token, "确认恢复保护副本", Text($"{backup.Archive}\n\n恢复到 {target.Path}"), "恢复副本") != ContentDialogResult.Primary) return;
+            var result = await Task.Run(() => WorldRestoreService.RestoreAsync(target, backup.Archive, () => Task.CompletedTask,
+                op.Token.ThrowIfCancellationRequested, op.Token, backup.Digest), op.Token);
+            outcome = $"保护副本已恢复到 {result.Path}";
+        }
+        catch (OperationCanceledException) { outcome = "操作已取消。"; }
+        catch (Exception ex) { outcome = ex.Message; }
+        finally
+        {
+            if (_operation == op)
+            {
+                _operation = null;
+                ShowBusy(false);
+                if (outcome != null) CloudSubtitle.Text = outcome;
+            }
         }
     }
 
-    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
-
-    /* ==================== 工具 ==================== */
-
-    private static string FormatSize(long bytes)
+    private IProgress<(long, long)> Progress(WorldCloudService c)
     {
-        if (bytes <= 0) return "0 B";
-        var mb = bytes / 1048576.0;
-        return mb >= 1024 ? $"{mb / 1024:F2} GB" : mb >= 1 ? $"{mb:F1} MB" : $"{bytes / 1024.0:F0} KB";
+        long previous = 0;
+        return new Progress<(long Done, long Total)>(p =>
+        {
+            if (c.Token.IsCancellationRequested || _owner != c.Principal || p.Done < previous + 1048576 && p.Done != p.Total) return;
+            previous = p.Done;
+            UploadBar.IsIndeterminate = false;
+            UploadBar.Value = p.Total > 0 ? 100.0 * p.Done / p.Total : 0;
+            UploadText.Text = $"{Size(p.Done)} / {Size(p.Total)}";
+        });
     }
 
-    private static string FormatTime(long ts)
-    {
-        if (ts <= 0) return "—";
-        var d = DateTimeOffset.FromUnixTimeSeconds(ts).ToLocalTime();
-        return d.ToString("yyyy-MM-dd HH:mm");
-    }
+    private void Cancel_Click(object sender, RoutedEventArgs e) => _operation?.Cancel();
+    private static string Size(long bytes) => bytes >= 1073741824 ? $"{bytes / 1073741824d:F2} GiB" : bytes >= 1048576 ? $"{bytes / 1048576d:F1} MiB" : bytes >= 1024 ? $"{bytes / 1024d:F1} KiB" : $"{bytes} B";
+    private static string RevisionText(CloudWorldRevision r) => $"#{r.Id} · {r.Version} · {Size(r.Size)} · {DateTimeOffset.FromUnixTimeSeconds(r.UpdatedAt).ToLocalTime():yyyy-MM-dd HH:mm:ss}";
 }

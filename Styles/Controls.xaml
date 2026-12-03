@@ -6,6 +6,7 @@
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:LinxLauncher.Controls"
     xmlns:services="using:LinxLauncher.Services">
 
     <!-- SeedMapWorkbench 的工作台外壳与 3D 投影共用的弹出层、CommandBar 和亚克力样式。 -->
@@ -578,6 +579,27 @@
         <Setter Property="HorizontalScrollMode" Value="Disabled" />
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
         <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+    </Style>
+    <!-- 普通内容页共用的单视口。列表与工作台继续自行管理滚动、缩放和捕获。 -->
+    <Style x:Key="PageScrollViewportStyle" TargetType="ContentControl">
+        <Setter Property="IsTabStop" Value="False" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ContentControl">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ScrollViewer x:Name="Viewport" Style="{StaticResource PageScrollStyle}" VerticalScrollBarVisibility="Hidden">
+                            <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" />
+                        </ScrollViewer>
+                        <controls:PersistentScrollBar Grid.Column="1" ScrollTarget="{Binding ElementName=Viewport}"
+                                                      AutomationProperties.Name="页面滚动条" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
     <!-- 内容区返回操作共用 WinUI 原生按钮模板，保留主题配色、交互状态和键盘焦点反馈。 -->
     <Style x:Key="PageBackButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">

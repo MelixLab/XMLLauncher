@@ -14,7 +14,6 @@ public sealed class ViewTransition
 {
     private readonly FrameworkElement[] _views;
     private readonly Frame _frame;
-    private readonly UISettings _settings = new();
     private FrameworkElement _current;
     private int _generation;
 
@@ -68,7 +67,7 @@ public sealed class ViewTransition
             var backEntry = _frame.CanGoBack ? _frame.BackStack[_frame.BackStack.Count - 1] : null;
             var backTarget = backEntry?.Parameter as FrameworkElement;
             bool goBack = !forward && backEntry is not null && ReferenceEquals(backTarget, target);
-            NavigationTransitionInfo transition = _settings.AnimationsEnabled
+            NavigationTransitionInfo transition = WindowAppearance.NavigateWithMotion
                 ? new SlideNavigationTransitionInfo
                 {
                     // GoBack 会自动反向播放；再次指定 FromLeft 会把返回方向反转两次。

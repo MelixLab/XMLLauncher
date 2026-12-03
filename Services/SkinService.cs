@@ -11,160 +11,40 @@ using Windows.Storage.Streams;
 
 namespace LinxLauncher.Services;
 
-/// <summary>
-/// 皮肤管理：导入 / 从正版账号同步 / 上传，以及**自己渲染**头像和全身预览。
-///
-/// 为什么不继续用 mc-heads 那张现成头像：那是第三方服务，拉的是「服务器上缓存的那个皮肤」，
-/// 用户在本机换了皮肤、或者用离线账户配了自定义皮肤，头像根本不会变。
-/// 这里直接把皮肤 PNG 读成像素，按 Minecraft 的 UV 图上裁头像 / 拼全身，
-/// 所以头像天然跟着皮肤走，断网也能显示。
-/// </summary>
+/// <summary>游戏角色的本机展示、静态缩略图和衣柜详情纹理。</summary>
 public static class SkinService
 {
     /// <summary>渲染结果缓存：同一张皮肤、同一个尺寸不用重复算。</summary>
     private static readonly Dictionary<string, ImageSource> Cache = new();
 
-    // ================= 皮肤文件 =================
+    public static Task<ImageSource?> GetDisplayBodyAsync(string accountId, int scale) =>
+        GetDisplayAsync(accountId, (path, model) => RenderBodyAsync(path, model, false, scale));
+    public static Task<ImageSource?> GetDisplayAvatarAsync(string accountId, int size) =>
+        GetDisplayAsync(accountId, (path, model) => RenderAvatarAsync(path, size, model));
+    internal static Task<SkinRenderer3D.SkinImage?> GetDisplaySkinAsync(string accountId) =>
+        GetDisplayAsync<SkinRenderer3D.SkinImage>(accountId, LoadSkinImageAsync);
 
-    /// <summary>合法皮肤：宽度必须是 64，高度 64（现代）或 32（旧版）。</summary>
-    public static async Task<(int width, int height)> ProbeAsync(string path)
+    private static async Task<T?> GetDisplayAsync<T>(string accountId, Func<string?, string, Task<T?>> load) where T : class
     {
-        var file = await StorageFile.GetFileFromPathAsync(path);
-        using var stream = await file.OpenAsync(FileAccessMode.Read);
-        var decoder = await BitmapDecoder.CreateAsync(stream);
-        return ((int)decoder.PixelWidth, (int)decoder.PixelHeight);
-    }
-
-    /// <summary>把用户选的 PNG 收进皮肤库，并挂到账户上。返回 null 表示成功，否则是错误文案。</summary>
-    public static async Task<string?> ImportAsync(GameAccount account, string sourcePath, CancellationToken ct)
-    {
-        try
+        var target = AccountService.Capture(accountId);
+        var account = AccountService.Store.FindById(accountId);
+        if (target is null || account is null) return null;
+        var book = WardrobeService.Read();
+        var look = WardrobeService.Bound(accountId, book);
+        string? path = null;
+        if (look is null && !book.Migrated.ContainsKey(accountId))
         {
-            var (w, h) = await ProbeAsync(sourcePath);
-            if (w != 64 || (h != 64 && h != 32))
-                return $"这张图是 {w}×{h}，不是 Minecraft 皮肤。皮肤必须是 64×64（或旧版 64×32）的 PNG。";
-
-            Directory.CreateDirectory(Paths.SkinsDir);
-            var name = account.Id + ".png";
-            var dest = Path.Combine(Paths.SkinsDir, name);
-
-            File.Copy(sourcePath, dest, true);
-            ct.ThrowIfCancellationRequested();
-
-            account.SkinFile = name;
-            account.SkinSource = "local";
-            Invalidate(dest);
-
-            // 顺手喂给 CustomSkinLoader（装了的话，离线皮肤进游戏也能看见）
-            TryFeedCustomSkinLoader(account);
-
-            return null;
+            try { path = WardrobeService.LegacyPath(account); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) { path = null; }
         }
-        catch (Exception ex)
+        if (look is not null)
         {
-            Log.Warn("导入皮肤失败：" + ex.Message);
-            return ex.Message;
+            path = WardrobeService.PathOf(look);
+            if (!File.Exists(path)) return null;
         }
-    }
-
-    /// <summary>从正版账号拉当前皮肤（需要有效的 Minecraft 令牌）。成功返回 null。</summary>
-    public static async Task<string?> SyncFromOfficialAsync(GameAccount account, CancellationToken ct)
-    {
-        if (!account.IsMicrosoft) return "离线账户没有官方皮肤，可以用「导入皮肤」选一张本地 PNG。";
-
-        try
-        {
-            var token = account.AccessToken;
-            if (string.IsNullOrEmpty(token)) return "这个正版账户还没有令牌，请重新登录一次。";
-
-            var profile = await MsAuthService.GetProfileAsync(token!, ct);
-            if (profile is null) return "读取角色档案失败，令牌可能过期了，去账户页重新登录一次。";
-
-            if (string.IsNullOrEmpty(profile.SkinUrl))
-                return "这个角色在 Minecraft 里还没有设置皮肤。";
-
-            var bytes = await Http.Client.GetByteArrayAsync(profile.SkinUrl!, ct);
-            if (bytes.Length == 0) return "下载皮肤失败：服务器返回了空文件。";
-
-            Directory.CreateDirectory(Paths.SkinsDir);
-            var name = account.Id + ".png";
-            var dest = Path.Combine(Paths.SkinsDir, name);
-            await File.WriteAllBytesAsync(dest, bytes, ct);
-
-            account.SkinFile = name;
-            account.SkinSource = "mojang";
-            account.SkinModel = string.Equals(profile.SkinVariant, "slim", StringComparison.OrdinalIgnoreCase) ? "slim" : "classic";
-            if (!string.IsNullOrEmpty(profile.Uuid)) account.Uuid = GameAccount.NormalizeUuid(profile.Uuid);
-
-            Invalidate(dest);
-            return null;
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("同步官方皮肤失败：" + ex.Message);
-            return ex.Message;
-        }
-    }
-
-    /// <summary>把账户当前皮肤上传成正版皮肤（只对正版账户有效）。成功返回 null。</summary>
-    public static async Task<string?> UploadToOfficialAsync(GameAccount account, CancellationToken ct)
-    {
-        if (!account.IsMicrosoft) return "离线账户不能上传皮肤到 Mojang。";
-
-        var path = account.SkinPath;
-        if (string.IsNullOrEmpty(path)) return "这个账户还没有皮肤，先导入一张。";
-
-        try
-        {
-            var bytes = await File.ReadAllBytesAsync(path, ct);
-            var ok = await MsAuthService.UploadSkinAsync(account.AccessToken ?? "", bytes, account.SkinModel, ct);
-            return ok ? null : "上传失败，令牌可能已过期，重新登录一次再试。";
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("上传皮肤失败：" + ex.Message);
-            return ex.Message;
-        }
-    }
-
-    /// <summary>删掉账户的皮肤（回到默认皮肤 / 首字母头像）。</summary>
-    public static void ClearSkin(GameAccount account)
-    {
-        try
-        {
-            var old = account.SkinPath;
-            account.SkinFile = null;
-            account.SkinSource = null;
-            if (!string.IsNullOrEmpty(old) && File.Exists(old)) File.Delete(old);
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("删除皮肤失败：" + ex.Message);
-        }
-    }
-
-    /// <summary>
-    /// 装了 CustomSkinLoader 的整合包会把本地皮肤放在 CustomSkinLoader/LocalSkin/skin/名字.png，
-    /// 这里顺手复制一份 —— 这样离线账户换了皮肤，进游戏也能看到（只影响本机）。
-    /// </summary>
-    private static void TryFeedCustomSkinLoader(GameAccount account)
-    {
-        try
-        {
-            var root = Path.Combine(Paths.GameDir, "CustomSkinLoader", "LocalSkin", "skin");
-            if (!Directory.Exists(root)) return;
-
-            var skin = account.SkinPath;
-            if (string.IsNullOrEmpty(skin)) return;
-
-            var dest = Path.Combine(root, account.Name + ".png");
-            File.Copy(skin, dest, true);
-            Log.Info("已同步离线皮肤到 CustomSkinLoader：" + dest);
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("写入 CustomSkinLoader 失败：" + ex.Message);
-        }
+        var model = look?.Model ?? account.SkinModel;
+        var image = await load(path, model);
+        return AccountService.IsValid(target) && WardrobeService.Bound(accountId, WardrobeService.Read())?.Id == look?.Id ? image : null;
     }
 
     // ================= 渲染 =================
@@ -218,6 +98,7 @@ public static class SkinService
             var dst = SkinRenderer3D.RenderAvatar(skin, size);
 
             var image = await ToImageAsync(dst, size, size);
+            if (Cache.Count >= 96) Cache.Remove(Cache.Keys.First());
             Cache[key] = image;
             return image;
         }
@@ -246,6 +127,7 @@ public static class SkinService
             var dst = SkinRenderer3D.RenderBody(skin, back, scale, out int dw, out int dh);
 
             var image = await ToImageAsync(dst, dw, dh);
+            if (Cache.Count >= 96) Cache.Remove(Cache.Keys.First());
             Cache[key] = image;
             return image;
         }
@@ -312,14 +194,14 @@ public static class SkinService
 
     private static async Task<ImageSource> ToImageAsync(byte[] premultipliedBgra, int w, int h)
     {
-        var bitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, w, h, BitmapAlphaMode.Premultiplied);
+        using var bitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, w, h, BitmapAlphaMode.Premultiplied);
         using (var writer = new DataWriter())
         {
             writer.WriteBytes(premultipliedBgra);
             bitmap.CopyFromBuffer(writer.DetachBuffer());
         }
 
-        var stream = new InMemoryRandomAccessStream();
+        using var stream = new InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
         encoder.SetSoftwareBitmap(bitmap);
         await encoder.FlushAsync();

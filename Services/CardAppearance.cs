@@ -34,6 +34,8 @@ public static class CardAppearance
         private readonly FrameworkElement _element;
         private readonly DependencyProperty? _property;
         private CornerRadius _rounded;
+        private Thickness _padding;
+        private readonly DependencyProperty? _paddingProperty;
         private long _token;
         private bool _loaded;
         private bool _applying;
@@ -41,6 +43,7 @@ public static class CardAppearance
         public State(FrameworkElement element)
         {
             _element = element;
+            _paddingProperty = element switch { Border => Border.PaddingProperty, Grid => Grid.PaddingProperty, _ => null };
             _property = element switch
             {
                 Control => Control.CornerRadiusProperty,
@@ -61,6 +64,7 @@ public static class CardAppearance
             if (_loaded || _property is null) return;
             _loaded = true;
             _rounded = (CornerRadius)_element.GetValue(_property);
+            if (_paddingProperty != null) _padding = (Thickness)_element.GetValue(_paddingProperty);
             _token = _element.RegisterPropertyChangedCallback(_property, RadiusChanged);
             ThemeService.AppearanceChanged += Apply;
             Apply();
@@ -80,7 +84,13 @@ public static class CardAppearance
             bool rounded = !settings.GlobalCardCornersEnabled &&
                 (!GetIsInteractiveCard(_element) || settings.RoundedCards);
             _applying = true;
-            _element.SetValue(_property, rounded ? _rounded : new CornerRadius(0));
+            var radius = settings.GlobalCardCornersEnabled ? new CornerRadius(WindowAppearance.Radius) : rounded ? _rounded : new CornerRadius(0);
+            _element.SetValue(_property, radius);
+            if (_paddingProperty != null)
+            {
+                var scale = WindowAppearance.Density;
+                _element.SetValue(_paddingProperty, new Thickness(_padding.Left * scale, _padding.Top * scale, _padding.Right * scale, _padding.Bottom * scale));
+            }
             _applying = false;
         }
 
@@ -92,6 +102,7 @@ public static class CardAppearance
             _element.UnregisterPropertyChangedCallback(_property, _token);
             // 缓存页面重入时从原始半径恢复，再应用当前设置。
             _element.SetValue(_property, _rounded);
+            if (_paddingProperty != null) _element.SetValue(_paddingProperty, _padding);
         }
 
         public void Detach()

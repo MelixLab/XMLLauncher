@@ -17,7 +17,7 @@
         </Grid.RowDefinitions>
 
         <Grid x:Name="AccountHeader" Style="{StaticResource PageContentStyle}" Padding="32,28,32,0">
-            <controls:PageBreadcrumb x:Name="AccountBreadcrumb" CurrentTitle="账户" ParentClicked="Back_Click" />
+            <controls:PageBreadcrumb x:Name="AccountBreadcrumb" CurrentTitle="游戏账号" ParentClicked="Back_Click" />
         </Grid>
 
         <ScrollViewer x:Name="PageScroller" Grid.Row="1" Margin="0,12,0,0"
@@ -42,7 +42,7 @@
                     <StackPanel>
                         <TextBlock
                             Style="{StaticResource PageSubtitleTextStyle}"
-                            Text="一摞账户卡，最上面那张就是进游戏用的身份。点下面任一张，它就抽上来展开。" />
+                            Text="选择角色可查看皮肤或设为默认。" />
                     </StackPanel>
 
                     <controls:AdaptiveWrapPanel

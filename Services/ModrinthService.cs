@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -51,7 +51,7 @@ public sealed class ModFile
 /// Modrinth 公开 API（不需要密钥）。PCL2 也是这么接的：搜索带 facets，
 /// 装的时候按加载器 + 游戏版本找最新 file，再把 required 依赖一起装上。
 /// </summary>
-public static class ModrinthService
+public static partial class ModrinthService
 {
     private const string Api = "https://api.modrinth.com/v2";
 
@@ -77,132 +77,6 @@ public static class ModrinthService
         "Quilt" => "quilt",
         _ => null
     };
-
-    public static async Task<(List<ModHit> hits, int total)> SearchAsync(
-        string query, string? loader, string? gameVersion, string sort, int offset, int limit, CancellationToken ct)
-    {
-        var url = new StringBuilder($"{Api}/search?query={Uri.EscapeDataString(query ?? "")}&limit={limit}&offset={offset}");
-
-        sort = sort switch
-        {
-            "下载量" => "downloads",
-            "最近更新" => "updated",
-            "最新发布" => "newest",
-            _ => "relevance"
-        };
-        url.Append("&index=").Append(sort);
-
-        var facets = new List<string>();
-        if (!string.IsNullOrEmpty(loader)) facets.Add($"[\"categories:{loader}\"]");
-        if (!string.IsNullOrEmpty(gameVersion)) facets.Add($"[\"versions:{gameVersion}\"]");
-        if (facets.Count > 0) url.Append("&facets=").Append(Uri.EscapeDataString("[" + string.Join(",", facets) + "]"));
-
-        using var resp = await Client.GetAsync(url.ToString(), ct);
-        var text = await resp.Content.ReadAsStringAsync(ct);
-        if (!resp.IsSuccessStatusCode)
-            throw new IOException("搜索失败：" + Explain(text));
-
-        using var doc = JsonDocument.Parse(text);
-        var root = doc.RootElement;
-
-        var total = root.TryGetProperty("total_hits", out var t) && t.TryGetInt32(out var n) ? n : 0;
-        var hits = new List<ModHit>();
-
-        if (root.TryGetProperty("hits", out var arr) && arr.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var h in arr.EnumerateArray())
-            {
-                hits.Add(new ModHit
-                {
-                    ProjectId = Str(h, "project_id"),
-                    Slug = Str(h, "slug"),
-                    Title = Str(h, "title"),
-                    Description = Str(h, "description"),
-                    Author = Str(h, "author"),
-                    Downloads = h.TryGetProperty("downloads", out var d) && d.TryGetInt64(out var dd) ? dd : 0,
-                    IconUrl = h.TryGetProperty("icon_url", out var i) && i.ValueKind == JsonValueKind.String ? i.GetString() : null
-                });
-            }
-        }
-
-        return (hits, total);
-    }
-
-    /// <summary>
-    /// 找这个 Mod 在（加载器 + 游戏版本）下最新的一个文件，并把 required 依赖也解析出来。
-    /// </summary>
-    public static async Task<ModFile?> ResolveAsync(string projectId, string? loader, string? gameVersion, CancellationToken ct)
-    {
-        var file = await GetLatestFileAsync(projectId, loader, gameVersion, ct);
-        if (file is null) return null;
-
-        foreach (var depId in file.RequiredProjectIds.Take(8))
-        {
-            try
-            {
-                var dep = await GetLatestFileAsync(depId, loader, gameVersion, ct);
-                if (dep is not null) file.Dependencies.Add(dep);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"解析依赖 {depId} 失败：{ex.Message}");
-            }
-        }
-
-        return file;
-    }
-
-    private static async Task<ModFile?> GetLatestFileAsync(string projectId, string? loader, string? gameVersion, CancellationToken ct)
-    {
-        var url = new StringBuilder($"{Api}/project/{Uri.EscapeDataString(projectId)}/version");
-        var query = new List<string>();
-        if (!string.IsNullOrEmpty(loader)) query.Add("loaders=" + Uri.EscapeDataString($"[\"{loader}\"]"));
-        if (!string.IsNullOrEmpty(gameVersion)) query.Add("game_versions=" + Uri.EscapeDataString($"[\"{gameVersion}\"]"));
-        if (query.Count > 0) url.Append('?').Append(string.Join("&", query));
-
-        using var resp = await Client.GetAsync(url.ToString(), ct);
-        var text = await resp.Content.ReadAsStringAsync(ct);
-        if (!resp.IsSuccessStatusCode) throw new IOException("获取文件列表失败：" + Explain(text));
-
-        using var doc = JsonDocument.Parse(text);
-        if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
-            return null;
-
-        // 取最新一个（Modrinth 已经按时间倒序）
-        var v = doc.RootElement[0];
-
-        if (!v.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array || files.GetArrayLength() == 0)
-            return null;
-
-        // 优先选 primary 文件
-        JsonElement chosen = files[0];
-        foreach (var f in files.EnumerateArray())
-        {
-            if (f.TryGetProperty("primary", out var p) && p.ValueKind == JsonValueKind.True) { chosen = f; break; }
-        }
-
-        var deps = new List<string>();
-        if (v.TryGetProperty("dependencies", out var depArr) && depArr.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var d in depArr.EnumerateArray())
-            {
-                var type = Str(d, "dependency_type");
-                var pid = Str(d, "project_id");
-                if (type == "required" && !string.IsNullOrEmpty(pid) && pid != projectId) deps.Add(pid);
-            }
-        }
-
-        return new ModFile
-        {
-            ProjectId = projectId,
-            Url = Str(chosen, "url"),
-            FileName = Str(chosen, "filename"),
-            Size = chosen.TryGetProperty("size", out var s) && s.TryGetInt64(out var size) ? size : 0,
-            VersionName = Str(v, "version_number"),
-            RequiredProjectIds = deps,
-            Sha1 = chosen.TryGetProperty("hashes", out var hashes) ? Str(hashes, "sha1") : ""
-        };
-    }
 
     // ================= 更新检查 =================
 
@@ -240,7 +114,9 @@ public static class ModrinthService
                 ["algorithm"] = "sha1"
             }.ToJsonString();
             using var body = new StringContent(payload, Encoding.UTF8, "application/json");
+            CheckRateLimit();
             using var resp = await Client.PostAsync($"{Api}/version_files", body, ct);
+            ObserveRateLimit(resp);
             var text = await resp.Content.ReadAsStringAsync(ct);
             if (!resp.IsSuccessStatusCode) throw new IOException("查询文件失败：" + Explain(text));
 
@@ -305,7 +181,7 @@ public static class ModrinthService
             ct.ThrowIfCancellationRequested();
             try
             {
-                var latest = await GetLatestFileAsync(projectId, loader, gameVersion, ct);
+                var latest = (await Releases("mods", projectId, loader, gameVersion, "release", ct)).FirstOrDefault()?.Files.FirstOrDefault();
                 if (latest is null || string.IsNullOrEmpty(latest.Url)) continue;
 
                 var localSha = byHash[jar];
@@ -317,11 +193,11 @@ public static class ModrinthService
                     LocalFile = jar,
                     LocalName = Path.GetFileName(jar),
                     OldVersion = "",
-                    NewFileName = latest.FileName,
+                    NewFileName = latest.Name,
                     NewUrl = latest.Url,
-                    NewSha1 = latest.Sha1,
+                    NewSha1 = latest.Sha1 ?? "",
                     NewSize = latest.Size,
-                    NewVersion = latest.VersionName
+                    NewVersion = latest.Version
                 });
             }
             catch (Exception ex)
@@ -338,7 +214,9 @@ public static class ModrinthService
                 var ids = result.Select(r => r.ProjectId).Distinct().ToList();
                 var idsJson = "[" + string.Join(",", ids.Select(id => "\"" + id + "\"")) + "]";
                 var url = $"{Api}/projects?ids={Uri.EscapeDataString(idsJson)}";
+                CheckRateLimit();
                 using var resp = await Client.GetAsync(url, ct);
+                ObserveRateLimit(resp);
                 if (resp.IsSuccessStatusCode)
                 {
                     using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));

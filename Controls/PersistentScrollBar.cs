@@ -5,16 +5,16 @@ using Microsoft.UI.Xaml.Media;
 
 namespace LinxLauncher.Controls;
 
-/// <summary>
-/// Native scrollbar for lists whose available content must remain discoverable.
-/// Shared by the biome/structure lists, without replacing either control template
-/// or changing the user's system-wide automatic scrollbar preference.
-/// </summary>
+/// <summary>为虚拟列表和普通页面的原有滚动视口提供独立的右侧滚动条。</summary>
 public sealed partial class PersistentScrollBar : UserControl
 {
     public static readonly DependencyProperty TargetProperty = DependencyProperty.Register(
         nameof(Target), typeof(ListView), typeof(PersistentScrollBar), new PropertyMetadata(null, TargetChanged));
+    public static readonly DependencyProperty ScrollTargetProperty = DependencyProperty.Register(
+        nameof(ScrollTarget), typeof(ScrollViewer), typeof(PersistentScrollBar), new PropertyMetadata(null, TargetChanged));
     private ScrollViewer? _viewer;
+    private long _heightToken;
+    private long _viewportToken;
     private bool _updating;
     private readonly ScrollBar _bar = new()
     {
@@ -26,6 +26,12 @@ public sealed partial class PersistentScrollBar : UserControl
     {
         get => (ListView?)GetValue(TargetProperty);
         set => SetValue(TargetProperty, value);
+    }
+
+    public ScrollViewer? ScrollTarget
+    {
+        get => (ScrollViewer?)GetValue(ScrollTargetProperty);
+        set => SetValue(ScrollTargetProperty, value);
     }
 
     public PersistentScrollBar()
@@ -46,13 +52,17 @@ public sealed partial class PersistentScrollBar : UserControl
 
     private void Attach()
     {
-        if (_viewer is not null || Target is null) return;
-        Target.ApplyTemplate();
-        _viewer = FindViewer(Target);
+        if (_viewer is not null) return;
+        _viewer = ScrollTarget;
+        if (_viewer is null && Target is { } list)
+        {
+            list.ApplyTemplate();
+            _viewer = FindViewer(list);
+        }
         if (_viewer is null) return;
         _viewer.ViewChanged += Viewer_Changed;
-        _viewer.SizeChanged += Viewer_SizeChanged;
-        _viewer.LayoutUpdated += Viewer_LayoutUpdated;
+        _heightToken = _viewer.RegisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, RangeChanged);
+        _viewportToken = _viewer.RegisterPropertyChangedCallback(ScrollViewer.ViewportHeightProperty, RangeChanged);
         Update();
     }
 
@@ -68,14 +78,13 @@ public sealed partial class PersistentScrollBar : UserControl
     {
         if (_viewer is null) return;
         _viewer.ViewChanged -= Viewer_Changed;
-        _viewer.SizeChanged -= Viewer_SizeChanged;
-        _viewer.LayoutUpdated -= Viewer_LayoutUpdated;
+        _viewer.UnregisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, _heightToken);
+        _viewer.UnregisterPropertyChangedCallback(ScrollViewer.ViewportHeightProperty, _viewportToken);
         _viewer = null;
     }
 
     private void Viewer_Changed(object? sender, ScrollViewerViewChangedEventArgs args) => Update();
-    private void Viewer_SizeChanged(object sender, SizeChangedEventArgs args) => Update();
-    private void Viewer_LayoutUpdated(object? sender, object args) => Update();
+    private void RangeChanged(DependencyObject sender, DependencyProperty property) => Update();
     private void Update()
     {
         if (_viewer is null || _updating) return;

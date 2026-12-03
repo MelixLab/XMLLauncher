@@ -1,4 +1,4 @@
-﻿<Page
+<Page
     x:Class="LinxLauncher.Views.CloudSavesPage"
     NavigationCacheMode="Enabled"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -25,7 +25,7 @@
                         <TextBlock
                             x:Name="CloudSubtitle"
                             Style="{StaticResource PageSubtitleTextStyle}"
-                            Text="把世界备份到服务器，换台机器也能接着玩。" />
+                            TextWrapping="Wrap" />
                     </StackPanel>
 
                     <!-- 两个同步按钮：一个往上推，一个往下拉 -->
@@ -69,7 +69,7 @@
                         Style="{StaticResource CaptionTextStyle}" />
                 </StackPanel>
 
-                <!-- 上传进度：只在传的时候出现 -->
+                <!-- 传输和本地校验进度 -->
                 <StackPanel
                     x:Name="UploadProgressPanel"
                     Margin="0,16,0,0"
@@ -86,12 +86,15 @@
                         Style="{StaticResource CaptionTextStyle}" />
                 </StackPanel>
 
-                <!-- 列表 -->
-                <TextBlock
-                    x:Name="ListTitle"
-                    Margin="0,24,0,8"
-                    Style="{StaticResource SectionTitleTextStyle}"
-                    Text="云端存档" />
+                <Button x:Name="CancelButton" Content="取消操作" Click="Cancel_Click" Visibility="Collapsed" />
+                <Grid Margin="0,24,0,8" ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock VerticalAlignment="Center" Style="{StaticResource SectionTitleTextStyle}" Text="云端存档" />
+                    <Button x:Name="ProtectionButton" Grid.Column="1" Content="恢复保护副本" Click="Protection_Click" />
+                </Grid>
 
                 <StackPanel x:Name="SaveList" Spacing="8" />
 

@@ -1,103 +1,86 @@
-<?xml version="1.0" encoding="utf-8"?>
-<Page
-    x:Class="LinxLauncher.Views.OverviewPage"
-    NavigationCacheMode="Enabled"
-    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:controls="using:LinxLauncher.Controls"
-    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
-    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-    Background="Transparent"
-    mc:Ignorable="d">
-
-    <ScrollViewer Style="{StaticResource PageScrollStyle}">
-        <Grid x:Name="CardHost" Background="Transparent" Style="{StaticResource PageContentStyle}" MaxWidth="1104"
-              SizeChanged="CardHost_SizeChanged"
-              PointerExited="CardHost_PointerExited">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
-            </Grid.RowDefinitions>
-            <StackPanel Spacing="10">
-                <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="概览" />
-                <TextBlock Style="{StaticResource PageSubtitleTextStyle}"
-                           Text="了解本机的 Minecraft 版本、模组加载器与下载情况，并进行必要操作。" />
+<Page x:Class="LinxLauncher.Views.OverviewPage" NavigationCacheMode="Required"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:LinxLauncher.Controls" Background="Transparent">
+    <ContentControl Style="{StaticResource PageScrollViewportStyle}">
+        <Grid x:Name="Layout" Style="{StaticResource PageContentStyle}" MaxWidth="1320" SizeChanged="Layout_SizeChanged" RowSpacing="16">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <StackPanel Spacing="4">
+                <TextBlock Text="概览" Style="{StaticResource PageTitleTextStyle}"/>
+                <TextBlock Text="了解本机的 Minecraft 版本、模组加载器与下载情况，并进行必要操作。"
+                    Style="{StaticResource PageSubtitleTextStyle}"/>
             </StackPanel>
-            <controls:AdaptiveWrapPanel Background="Transparent" Grid.Row="1" Margin="0,28,0,0"
-                                        ItemMinWidth="232" MaxColumns="3" Spacing="8" ContentPadding="6,4,6,4">
-                <controls:FeatureCard
-                    x:Name="VersionCard"
-                    IconTemplate="{StaticResource IconCardGame}"
-                    NavTag="versions">
-                    <controls:FeatureCard.Actions>
-                        <!-- 点这里弹出小浮窗选版本，选哪个就直接启动哪个 -->
-                        <Button
-                            Click="VersionPick_Click"
-                            Content="选择版本"
-                            Style="{StaticResource CardActionButtonStyle}" />
-                    </controls:FeatureCard.Actions>
-                </controls:FeatureCard>
-
-                <controls:FeatureCard
-                    x:Name="LoaderCard"
-                    IconTemplate="{StaticResource IconCardLoader}"
-                    NavTag="versions">
-                    <controls:FeatureCard.Actions>
-                        <Button
-                            Click="GoVersions_Click"
-                            Content="安装加载器"
-                            Style="{StaticResource CardActionButtonStyle}" />
-                    </controls:FeatureCard.Actions>
-                </controls:FeatureCard>
-
-                <controls:FeatureCard
-                    x:Name="SpeedCard"
-                    IconTemplate="{StaticResource IconCardDownload}"
-                    NavTag="settings">
-                    <controls:FeatureCard.Actions>
-                        <Button
-                            Click="GoSettings_Click"
-                            Content="下载设置"
-                            Style="{StaticResource CardActionButtonStyle}" />
-                    </controls:FeatureCard.Actions>
-                </controls:FeatureCard>
-
-                <controls:FeatureCard
-                    x:Name="InstalledCard"
-                    IconTemplate="{StaticResource IconCardLibrary}"
-                    NavTag="versions">
-                    <controls:FeatureCard.Actions>
-                        <Button
-                            Click="GoInstalled_Click"
-                            Content="管理版本"
-                            Style="{StaticResource CardActionButtonStyle}" />
-                    </controls:FeatureCard.Actions>
-                </controls:FeatureCard>
-
-                <controls:FeatureCard
-                    x:Name="JavaCard"
-                    IconTemplate="{StaticResource IconCardJava}"
-                    NavTag="settings">
-                    <controls:FeatureCard.Actions>
-                        <Button
-                            Click="GoSettings_Click"
-                            Content="更换 Java"
-                            Style="{StaticResource CardActionButtonStyle}" />
-                    </controls:FeatureCard.Actions>
-                </controls:FeatureCard>
-
-                <controls:FeatureCard
-                    x:Name="TaskCard"
-                    IconTemplate="{StaticResource IconCardTask}"
-                    NavTag="downloads">
-                    <controls:FeatureCard.Actions>
-                        <Button
-                            Click="GoDownloads_Click"
-                            Content="查看任务"
-                            Style="{StaticResource CardActionButtonStyle}" />
-                    </controls:FeatureCard.Actions>
-                </controls:FeatureCard>
-            </controls:AdaptiveWrapPanel>
+            <Grid x:Name="Body" Grid.Row="1">
+                <Grid.ColumnDefinitions><ColumnDefinition x:Name="MainColumn" Width="*"/><ColumnDefinition x:Name="SideColumn" Width="Auto"/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <controls:AdaptiveWrapPanel x:Name="Cards" VerticalAlignment="Top" UseFixedCardSize="True" MaxColumns="3" Spacing="8">
+                    <controls:AdaptiveWrapPanel.Resources>
+                        <Style TargetType="ContentControl">
+                            <Setter Property="IsTabStop" Value="False"/>
+                        </Style>
+                    </controls:AdaptiveWrapPanel.Resources>
+                    <controls:FeatureCard x:Name="StartGame" Header="开始游戏" IsEnabled="False" Invoked="SelectVersion_Click"
+                        IconTemplate="{StaticResource IconCardGame}" Status="选择游戏实例和角色。">
+                        <controls:FeatureCard.Actions>
+                            <Button Content="选择版本" Click="SelectVersion_Click" Style="{StaticResource CardActionButtonStyle}"/>
+                        </controls:FeatureCard.Actions>
+                    </controls:FeatureCard>
+                    <controls:FeatureCard Header="资源库" Tag="resource-library" Invoked="Route_Click"
+                        IconTemplate="{StaticResource IconCardLibrary}" Status="浏览版本、模组、整合包和地图。">
+                        <controls:FeatureCard.Actions>
+                            <Button Content="浏览资源" Tag="resource-library" Click="Route_Click" Style="{StaticResource CardActionButtonStyle}"/>
+                        </controls:FeatureCard.Actions>
+                    </controls:FeatureCard>
+                    <controls:FeatureCard Header="联机" Tag="relay" Invoked="Route_Click" Status="创建房间，或加入朋友的世界。">
+                        <controls:FeatureCard.IconTemplate>
+                            <DataTemplate><FontIcon Glyph="&#xE704;" FontSize="44"/></DataTemplate>
+                        </controls:FeatureCard.IconTemplate>
+                        <controls:FeatureCard.Actions>
+                            <Button Content="去联机" Tag="relay" Click="Route_Click" Style="{StaticResource CardActionButtonStyle}"/>
+                        </controls:FeatureCard.Actions>
+                    </controls:FeatureCard>
+                    <controls:FeatureCard Header="工具箱" Tag="tools" Invoked="Route_Click"
+                        IconTemplate="{StaticResource IconCardJava}" Status="打开种子地图、模组汉化和投影预览。">
+                        <controls:FeatureCard.Actions>
+                            <Button Content="打开工具箱" Tag="tools" Click="Route_Click" Style="{StaticResource CardActionButtonStyle}"/>
+                        </controls:FeatureCard.Actions>
+                    </controls:FeatureCard>
+                    <controls:FeatureCard x:Name="History" Header="游玩记录" Tag="history" Invoked="Route_Click"
+                        IconTemplate="{StaticResource IconCardTask}">
+                        <controls:FeatureCard.Actions>
+                            <Button Content="查看记录" Tag="history" Click="Route_Click" Style="{StaticResource CardActionButtonStyle}"/>
+                        </controls:FeatureCard.Actions>
+                    </controls:FeatureCard>
+                    <controls:FeatureCard Header="XML 社区" Tag="community" Invoked="Route_Click" Status="浏览玩家帖子、提问或分享存档。">
+                        <controls:FeatureCard.IconTemplate>
+                            <DataTemplate><FontIcon Glyph="&#xE8BD;" FontSize="44"/></DataTemplate>
+                        </controls:FeatureCard.IconTemplate>
+                        <controls:FeatureCard.Actions>
+                            <Button Content="浏览社区" Tag="community" Click="Route_Click" Style="{StaticResource CardActionButtonStyle}"/>
+                        </controls:FeatureCard.Actions>
+                    </controls:FeatureCard>
+                </controls:AdaptiveWrapPanel>
+                <StackPanel x:Name="Side" Grid.Row="1" VerticalAlignment="Top" Margin="0,24,0,0">
+                    <StackPanel x:Name="Profile" HorizontalAlignment="Center" Spacing="12" Visibility="Collapsed">
+                        <Image x:Name="Skin" Width="128" Height="256" Stretch="Uniform" HorizontalAlignment="Center" Visibility="Collapsed"/>
+                        <Button x:Name="Wardrobe" Content="打开衣柜" HorizontalAlignment="Center" Click="Wardrobe_Click"/>
+                    </StackPanel>
+                    <StackPanel x:Name="QuickLinks" Spacing="4">
+                        <TextBlock Text="快速跳转" Style="{StaticResource SectionHeaderTextStyle}"/>
+                        <StackPanel Margin="16,0,0,0" Spacing="4">
+                            <HyperlinkButton x:Name="VersionLink" HorizontalAlignment="Left" Padding="0,4" Content="版本与加载器" Tag="versions" Click="Route_Click"/>
+                            <HyperlinkButton x:Name="SettingsLink" HorizontalAlignment="Left" Padding="0,4" Content="下载与 Java 设置" Tag="settings" Click="Route_Click"/>
+                        </StackPanel>
+                    </StackPanel>
+                    <StackPanel x:Name="ResumePanel" Margin="0,16,0,0" Spacing="6" Visibility="Collapsed">
+                        <TextBlock x:Name="ResumeText" Style="{StaticResource CardTitleTextStyle}" TextWrapping="Wrap"/>
+                        <controls:AdaptiveWrapPanel Spacing="8">
+                            <Button x:Name="Play" Content="继续游玩" Click="Play_Click" Style="{StaticResource PrimaryActionButtonStyle}"/>
+                            <Button x:Name="Change" Content="仅本次换角色" Click="ChangeRole_Click" Visibility="Collapsed"/>
+                        </controls:AdaptiveWrapPanel>
+                    </StackPanel>
+                    <TextBlock x:Name="LastAttempt" Margin="0,6,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+                </StackPanel>
+            </Grid>
         </Grid>
-    </ScrollViewer>
+    </ContentControl>
 </Page>

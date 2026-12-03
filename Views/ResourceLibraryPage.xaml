@@ -1,0 +1,50 @@
+<Page
+    x:Class="LinxLauncher.Views.ResourceLibraryPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:LinxLauncher.Controls"
+    Background="Transparent">
+    <Page.Resources>
+        <Style TargetType="ContentControl">
+            <Setter Property="IsTabStop" Value="False" />
+        </Style>
+        <Style x:Key="ResourceIconStyle" TargetType="FontIcon">
+            <Setter Property="FontFamily" Value="{StaticResource IconFontFamily}" />
+            <Setter Property="FontSize" Value="44" />
+            <Setter Property="Foreground" Value="{ThemeResource BrandBrush}" />
+        </Style>
+        <DataTemplate x:Key="VersionsIcon"><FontIcon Style="{StaticResource ResourceIconStyle}" Glyph="&#xE8B7;" /></DataTemplate>
+        <DataTemplate x:Key="ModsIcon"><FontIcon Style="{StaticResource ResourceIconStyle}" Glyph="&#xEA86;" /></DataTemplate>
+        <DataTemplate x:Key="ShadersIcon"><FontIcon Style="{StaticResource ResourceIconStyle}" Glyph="&#xE706;" /></DataTemplate>
+        <DataTemplate x:Key="ResourcePacksIcon"><FontIcon Style="{StaticResource ResourceIconStyle}" Glyph="&#xE8B9;" /></DataTemplate>
+        <DataTemplate x:Key="ModpacksIcon"><FontIcon Style="{StaticResource ResourceIconStyle}" Glyph="&#xE7B8;" /></DataTemplate>
+        <DataTemplate x:Key="DatapacksIcon"><FontIcon Style="{StaticResource ResourceIconStyle}" Glyph="&#xE943;" /></DataTemplate>
+        <DataTemplate x:Key="MapsIcon"><FontIcon Style="{StaticResource ResourceIconStyle}" Glyph="&#xE707;" /></DataTemplate>
+    </Page.Resources>
+
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <ScrollViewer x:Name="Viewport" Style="{StaticResource PageScrollStyle}" VerticalScrollBarVisibility="Hidden">
+            <Grid x:Name="PageBody" Style="{StaticResource PageContentStyle}" RowSpacing="16">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock x:Name="ResourceLibraryHeading" Text="资源库概览" Style="{StaticResource PageTitleTextStyle}" />
+                <controls:AdaptiveWrapPanel x:Name="Cards" Grid.Row="1" UseFixedCardSize="True" Spacing="8" MaxColumns="3">
+                    <controls:FeatureCard Header="版本库" NavTag="versions" IconTemplate="{StaticResource VersionsIcon}" />
+                    <controls:FeatureCard Header="Mod 下载" NavTag="mods" IconTemplate="{StaticResource ModsIcon}" />
+                    <controls:FeatureCard Header="光影包" NavTag="shaders" IconTemplate="{StaticResource ShadersIcon}" />
+                    <controls:FeatureCard Header="资源包" NavTag="resourcepacks" IconTemplate="{StaticResource ResourcePacksIcon}" />
+                    <controls:FeatureCard Header="整合包" NavTag="modpacks" IconTemplate="{StaticResource ModpacksIcon}" />
+                    <controls:FeatureCard Header="数据包" NavTag="datapacks" IconTemplate="{StaticResource DatapacksIcon}" />
+                    <controls:FeatureCard Header="地图" NavTag="maps" IconTemplate="{StaticResource MapsIcon}" />
+                </controls:AdaptiveWrapPanel>
+            </Grid>
+        </ScrollViewer>
+        <controls:PersistentScrollBar Grid.Column="1" ScrollTarget="{x:Bind Viewport}" AutomationProperties.Name="页面滚动条" />
+    </Grid>
+</Page>

@@ -13,35 +13,24 @@ namespace LinxLauncher.Controls;
 ///   · 每一步设置 = ContentDialog（和启动器其它对话框长得一模一样）
 ///   · 页面介绍   = TeachingTip（系统自带的气泡，带指向箭头，就是「VOS3 那种气泡」）
 ///
-/// 流程：欢迎 → 登录方式（离线 / 正版）→ XML 账号 → 六个页面的气泡巡览 → 完成。
-/// 全程不下载任何东西；只有用户主动点登录时才联网。
+/// 流程：欢迎 → 登录方式（离线 / 正版）→ XML 账号 → 可用页面的气泡巡览 → 完成。
+/// 游戏安装由玩家在版本库确认。
 /// </summary>
 public sealed class OnboardingFlow
 {
-    private sealed record TourStep(string Tag, string Title, string Body, string Label);
+    private sealed record TourStep(string Tag, string Title, string Body);
 
     /// <summary>巡览步骤：点「下一步」自动切到对应页面，气泡指到侧栏那一项上。</summary>
     private static readonly TourStep[] TourSteps =
-    {
-        new("overview", "概览：一屏看清家底",
-            "六张卡片分别是启动器、加载器、下载设置、已装版本、Java 和下载任务。点卡片上的按钮就能直接跳过去。",
-            "概览"),
-        new("versions", "版本库：管理装好的版本",
-            "本机所有实例都在这里。要装 Fabric / Forge 就在这一页选加载器，启动器会自动补齐依赖；每个版本还能单独设内存和版本隔离。",
-            "版本库"),
-        new("downloads", "下载：先把原版装上",
-            "第一次玩要先下载一个原版版本。进度会出现在「下载中」，可以随时取消，不会留下半截文件。",
-            "下载"),
-        new("mods", "Mod 下载：从 Modrinth 找模组",
-            "搜索、看简介、一键装进当前版本。装之前留意模组支持的版本和加载器要跟你的实例对得上，否则游戏起不来。",
-            "Mod 下载"),
-        new("relay", "联机：和朋友玩同一个存档",
-            "你开局域网、把联机码发给朋友，对方输码就能进来；1.20 以上会自动直接进服。这一步需要登录 XML 账号。",
-            "联机"),
-        new("settings", "设置：内存和 Java",
-            "内存建议 4096 MB 起（模组多就往上加）；Java 一般自动选，起不来时到这里换一个。下载镜像通常不用动。",
-            "设置"),
-    };
+    [
+        new("overview", "概览", "查看当前游戏角色的皮肤、最近玩过的实例和服务器。首次游玩可从这里安装第一个实例。"),
+        new("versions", "版本库", "在「获取版本」里选游戏版本和加载器。「已安装实例」可以打开或管理已有实例。"),
+        new("downloads", "下载管理", "安装开始后，在这里查看进度、处理暂停的任务或打开安装结果。"),
+        new("history", "游玩记录", "按角色、实例或日期查看已观察到的游玩时间，也可以把选中的记录导出到本机。"),
+        new("servers", "游戏服务器", "收藏服务器地址，选中后可以查人数和延迟，或选择实例进入。"),
+        new("relay", "联机", "用 XML 账号创建或加入房间。访客连接隧道后，选择用于进入房间的游戏实例。"),
+        new("settings", "设置", "在常规设置中选择 Java 和游戏目录，在外观设置中调整布局。"),
+    ];
 
     private readonly MainWindow _window;
 
@@ -52,16 +41,9 @@ public sealed class OnboardingFlow
     public async Task RunAsync()
     {
         // 已经设好的步骤不重复问：这是「重新开始向导」最常见的用法
-        if (LinxAccountService.IsLoggedIn)
-        {
-            await RunTourAsync();
-            await ShowDoneAsync();
-            return;
-        }
-
         if (AccountService.IsMicrosoft)
         {
-            await ShowXmlAsync();
+            if (!LinxAccountService.IsLoggedIn) await ShowXmlAsync();
             await RunTourAsync();
             await ShowDoneAsync();
             return;
@@ -70,7 +52,7 @@ public sealed class OnboardingFlow
         if (!await ShowWelcomeAsync()) return;
 
         await ShowAccountAsync();
-        await ShowXmlAsync();
+        if (!LinxAccountService.IsLoggedIn) await ShowXmlAsync();
         await RunTourAsync();
         await ShowDoneAsync();
     }
@@ -81,10 +63,10 @@ public sealed class OnboardingFlow
     {
         var panel = new StackPanel { Spacing = 12, MaxWidth = 440 };
         panel.Children.Add(Text(
-            "接下来会问你两件事：用什么身份进游戏、要不要登录 XML 账号，然后带你认一遍左侧的六个页面。设置随时能改，也能在「设置 → 新手向导」里重新开始。",
+            "接下来会问你两件事：用什么身份进游戏、要不要登录 XML 账号，然后介绍启动器里的常用页面。设置随时能改，也能在「设置 → 新手向导」里重新开始。",
             13.5, 21));
         panel.Children.Add(Banner(
-            "这个向导不会下载任何文件：不装游戏、不装 Java、不动你已有的版本库。只有你主动点登录时才会联网。"));
+            "版本库用于选择和安装游戏，安装进度可以在下载管理中查看。"));
 
         // 用户体验改进计划：默认开启，这一页就能取消
         var telemetryBox = new CheckBox
@@ -116,7 +98,7 @@ public sealed class OnboardingFlow
         var choices = new RadioButtons { SelectedIndex = 0 };
         choices.Items.Add(Choice(
             "离线模式",
-            "不用任何账号，名字自己起。单机、局域网和大部分服务器都能进。"));
+            "用本地角色玩单机，服务器可能要求正版登录。"));
         choices.Items.Add(Choice(
             "Microsoft 正版账号",
             "已购买 Minecraft: Java Edition 就用这个。会打开网页让你输一串代码，登录完自动继续。"));
@@ -124,7 +106,7 @@ public sealed class OnboardingFlow
         var nameBox = new TextBox
         {
             Header = "游戏里的名字",
-            Text = AppState.Settings.PlayerName,
+            Text = AccountService.Current?.Name ?? AppState.Settings.PlayerName,
             MaxLength = 16,
             PlaceholderText = "1–16 个字符，可以中文",
             Margin = new Thickness(0, 8, 0, 0)
@@ -132,7 +114,7 @@ public sealed class OnboardingFlow
 
         var panel = new StackPanel { Spacing = 10, MaxWidth = 440 };
         panel.Children.Add(StepLabel("第 1 步 / 共 3 步"));
-        panel.Children.Add(Text("这一步只决定游戏里显示的名字、以及能不能进正版服务器。以后点侧栏左下角的头像随时能切换。", 13, 20));
+        panel.Children.Add(Text("这一步只决定游戏里显示的名字、以及能不能进正版服务器。以后可以到游戏账号页更换默认角色。", 13, 20));
         panel.Children.Add(choices);
         panel.Children.Add(nameBox);
 
@@ -140,190 +122,36 @@ public sealed class OnboardingFlow
             nameBox.Visibility = choices.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var dialog = Dialog("用什么身份进游戏？", panel, primary: "继续", close: "跳过");
-        var result = await SafeShowAsync(dialog);
-        if (result != ContentDialogResult.Primary) return;
-
-        if (choices.SelectedIndex == 1)
+        while (await SafeShowAsync(dialog) == ContentDialogResult.Primary)
         {
-            // 微软登录自己要开一个 ContentDialog：两个对话框不能同时开，隔一下
-            await Task.Delay(260);
-            await _window.MicrosoftLoginAsync();
-            // 登录对话框收起也有动画，等它走完再开下一步的对话框
-            await Task.Delay(350);
+            if (choices.SelectedIndex == 1)
+            {
+                if (await GameAccountDialog.SignInAsync(Root, null, default) == null) continue;
+            }
+            else
+            {
+                try { AccountService.AddOffline(nameBox.Text); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _window.Toast("保存角色失败，请检查配置目录后重试。", true); continue; }
+            }
+            _window.RefreshAccountUi();
             return;
         }
-
-        var name = nameBox.Text.Trim();
-        if (string.IsNullOrEmpty(name)) name = "Steve";
-
-        AppState.Settings.PlayerName = name;
-        if (AccountService.IsMicrosoft) AccountService.UseOffline();
-        SettingsService.Save();
-        _window.RefreshAccountUi();
     }
-
-    // ================= 3. XML 账号 =================
 
     private async Task ShowXmlAsync()
     {
-        bool loggedIn = false;
-
-        var userBox = new TextBox { Header = "用户名", PlaceholderText = "3–24 位", MaxLength = 24 };
-        var passBox = new PasswordBox { Header = "密码", PlaceholderText = "至少 6 位" };
-
-        var fields = new Grid { ColumnSpacing = 8 };
-        fields.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        fields.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        fields.Children.Add(userBox);
-        Grid.SetColumn(passBox, 1);
-        fields.Children.Add(passBox);
-
-        // 服务端注册强制邮箱验证，向导里也得能发码
-        var emailBox = new TextBox { Header = "邮箱（注册用）", PlaceholderText = "QQ / 163 / 126 这类国内邮箱" };
-        var codeBox = new TextBox { Header = "验证码", PlaceholderText = "6 位数字", MaxLength = 6 };
-        var sendBtn = new Button { Content = "发送验证码", VerticalAlignment = VerticalAlignment.Bottom };
-
-        var emailRow = new Grid { ColumnSpacing = 8 };
-        emailRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        emailRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
-        emailRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        emailRow.Children.Add(emailBox);
-        Grid.SetColumn(codeBox, 1);
-        emailRow.Children.Add(codeBox);
-        Grid.SetColumn(sendBtn, 2);
-        emailRow.Children.Add(sendBtn);
-
-        var status = Text("", 12.5, 18);
-        status.TextWrapping = TextWrapping.Wrap;
-        status.Visibility = Visibility.Collapsed;
-
-        var loginButton = new Button { Content = "登录", Style = AccentStyle, MinWidth = 88 };
-        var registerButton = new Button { Content = "注册新账号" };
-
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        actions.Children.Add(loginButton);
-        actions.Children.Add(registerButton);
-
-        var panel = new StackPanel { Spacing = 10, MaxWidth = 440 };
-        panel.Children.Add(StepLabel("第 2 步 / 共 3 步"));
-        panel.Children.Add(Text(
-            "XML 账号是本站账号：联机开房间、同步头像、在网页端管理都用它。登录后功能最全，我们强烈推荐登录；不登录也能玩单机，只是联机用不了。",
-            13, 20));
-        panel.Children.Add(Banner(
-            "登录以后可以：和朋友联机（各输一个联机码进同一个存档）、头像在网页端同步、公告与版本管理走同一个账号。"));
-        panel.Children.Add(fields);
-        panel.Children.Add(emailRow);
-        panel.Children.Add(actions);
-        panel.Children.Add(status);
-
-        var dialog = Dialog("再登录一个 XML 账号", panel, close: "先跳过");
-
-        async Task DoAuthAsync(bool register)
+        var login = new XmlAccountDialog();
+        var dialog = Dialog("XML 服务账号", Text(LinxAccountService.GetSignInRecovery()?.Message ?? "云存档、联机和社区使用 XML 账号。", 13, 20),
+            primary: "登录", secondary: "注册", close: "先跳过");
+        while (true)
         {
-            var user = userBox.Text.Trim();
-            var pass = passBox.Password;
-            var email = emailBox.Text.Trim();
-            var code = codeBox.Text.Trim();
-
-            if (user.Length < 3 || pass.Length < 6)
+            var choice = await SafeShowAsync(dialog);
+            if (choice == ContentDialogResult.None) return;
+            if (await login.ShowAsync(Root, choice == ContentDialogResult.Secondary, default) != null)
             {
-                SetStatus("用户名至少 3 位，密码至少 6 位。", error: true);
-                return;
-            }
-            if (register && (!email.Contains('@') || code.Length < 4))
-            {
-                SetStatus("注册要填邮箱并点「发送验证码」，把邮件里的 6 位数字填进来。", error: true);
-                return;
-            }
-
-            loginButton.IsEnabled = false;
-            registerButton.IsEnabled = false;
-            SetStatus(register ? "正在注册…" : "正在登录…");
-
-            try
-            {
-                if (register)
-                    SetStatus(await LinxAccountService.RegisterAsync(user, pass, email, code, default));
-
-                // 向导里已经有对话框开着，不能再弹验证码框：开了二次验证的账号提示去设置页登录
-                if (!await _window.ServerLoginAsync(user, pass, status, allowPrompt: false))
-                {
-                    SetStatus("这个账号开了邮箱二次验证，请先跳过向导，到「设置 → XML 账号」里登录。", error: true);
-                    return;
-                }
-
-                loggedIn = true;
-                SetStatus($"已登录「{user}」，正在继续…");
                 _window.RefreshAccountUi();
-
-                await Task.Delay(600);
-                dialog.Hide();
-            }
-            catch (Exception ex)
-            {
-                SetStatus(ex.Message, error: true);
-            }
-            finally
-            {
-                loginButton.IsEnabled = true;
-                registerButton.IsEnabled = true;
-            }
-        }
-
-        var cooldown = 0;
-        var codeTimer = dialog.DispatcherQueue.CreateTimer();
-        codeTimer.Interval = TimeSpan.FromSeconds(1);
-        codeTimer.IsRepeating = true;
-        codeTimer.Tick += (_, _) =>
-        {
-            cooldown--;
-            if (cooldown <= 0)
-            {
-                cooldown = 0;
-                codeTimer.Stop();
-                sendBtn.IsEnabled = true;
-                sendBtn.Content = "发送验证码";
-            }
-            else sendBtn.Content = $"重发({cooldown}s)";
-        };
-
-        sendBtn.Click += async (_, _) =>
-        {
-            var email = emailBox.Text.Trim();
-            if (!email.Contains('@'))
-            {
-                SetStatus("先填一个邮箱（只支持国内邮箱）。", error: true);
                 return;
             }
-
-            sendBtn.IsEnabled = false;
-            SetStatus("正在发送验证码…");
-            try
-            {
-                var (message, debug) = await LinxAccountService.SendEmailCodeAsync(email, "register", default);
-                if (!string.IsNullOrEmpty(debug)) codeBox.Text = debug;
-                SetStatus(string.IsNullOrEmpty(debug) ? message : message + "（测试服验证码：" + debug + "）");
-                cooldown = 60;
-                codeTimer.Start();
-            }
-            catch (Exception ex)
-            {
-                sendBtn.IsEnabled = true;
-                SetStatus(ex.Message, error: true);
-            }
-        };
-
-        loginButton.Click += async (_, _) => await DoAuthAsync(register: false);
-        registerButton.Click += async (_, _) => await DoAuthAsync(register: true);
-
-        await SafeShowAsync(dialog);
-        _ = loggedIn; // 是否登录成功不影响后面：失败也能继续往下走
-
-        void SetStatus(string text, bool error = false)
-        {
-            status.Text = text;
-            status.Foreground = Res(error ? "NoticeTextBrush" : "SecondaryTextBrush");
-            status.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
         }
     }
 
@@ -331,32 +159,35 @@ public sealed class OnboardingFlow
 
     private async Task RunTourAsync()
     {
+        var steps = TourSteps.Where(step => MainWindow.IsRouteAvailable(step.Tag)).ToArray();
         int index = 0;
-        while (index >= 0 && index < TourSteps.Length)
+        while (index >= 0 && index < steps.Length)
         {
-            int move = await ShowTourStepAsync(index);
+            int move = await ShowTourStepAsync(steps, index);
             if (move == 0) return;     // 跳过导览
             index += move;
         }
     }
 
     /// <summary>返回 1 = 下一步，-1 = 上一步，0 = 结束。</summary>
-    private Task<int> ShowTourStepAsync(int index)
+    private Task<int> ShowTourStepAsync(TourStep[] steps, int index)
     {
-        var step = TourSteps[index];
+        var step = steps[index];
         var completion = new TaskCompletionSource<int>();
 
         _window.NavigateTo(step.Tag);
+        var anchor = _window.GetNavItemAnchor(step.Tag);
+        var title = anchor is NavigationViewItem { Content: string label } ? label : step.Title;
 
         var tip = new TeachingTip
         {
-            Target = _window.GetNavItemAnchor(step.Tag),
+            Target = anchor,
             PreferredPlacement = TeachingTipPlacementMode.Right,
             // TeachingTip 的 Title / Subtitle 都是纯文本，进度写在标题前缀里
-            Title = $"{index + 1} / {TourSteps.Length} · {step.Title}",
+            Title = $"{index + 1} / {steps.Length} · {title}",
             Subtitle = step.Body,
             IsLightDismissEnabled = false,
-            ActionButtonContent = index == TourSteps.Length - 1 ? "看完了" : "下一步",
+            ActionButtonContent = index == steps.Length - 1 ? "看完了" : "下一步",
             CloseButtonContent = "跳过导览"   // 系统气泡只有一个次要按钮位，写「上一步」容易被当成关闭
         };
 
@@ -396,28 +227,33 @@ public sealed class OnboardingFlow
 
     private async Task ShowDoneAsync()
     {
-        var summary = new StackPanel { Spacing = 10, MaxWidth = 440 };
-        summary.Children.Add(StepLabel("第 3 步 / 共 3 步"));
-        summary.Children.Add(Text(
-            "下面是这次的设置结果。之后想改，点侧栏左下角的头像，或者去「设置 → 新手向导」重新走一遍。",
-            13, 20));
-        summary.Children.Add(SummaryRow(
-            "游戏身份",
-            AccountService.IsMicrosoft ? $"正版 · {AppState.Settings.MsName}" : $"离线 · {AppState.Settings.PlayerName}"));
-        summary.Children.Add(SummaryRow(
-            "XML 账号",
-            LinxAccountService.IsLoggedIn
-                ? $"已登录 · {LinxAccountService.DisplayName}"
-                : "未登录 · 联机和头像同步用不了，随时能在头像里登"));
-        summary.Children.Add(SummaryRow(
-            "已装版本",
-            AppState.Installed.Count > 0
-                ? $"{AppState.Installed.Count} 个，可以直接启动"
-                : "还没有 · 先去「下载」页装一个原版"));
+        while (true)
+        {
+            bool empty = AppState.Instances.List().Count == 0;
+            var summary = new StackPanel { Spacing = 10, MaxWidth = 440 };
+            summary.Children.Add(StepLabel("第 3 步 / 共 3 步"));
+            summary.Children.Add(Text(
+                "可在「游戏账户」管理角色，或到「设置 → 高级 → 新手向导」重新开始。",
+                13, 20));
+            summary.Children.Add(SummaryRow(
+                "游戏身份",
+                AccountService.CaptureCurrent() is { } role ? $"{(role.IsMicrosoft ? "正版" : "离线")} · {role.Name}" : "未选择角色"));
+            summary.Children.Add(SummaryRow(
+                "XML 账号",
+                LinxAccountService.IsLoggedIn
+                    ? $"已登录 · {LinxAccountService.DisplayName}"
+                    : "未登录 · 可在设置的 XML 账户页登录"));
+            summary.Children.Add(SummaryRow(
+                "游戏实例", empty ? "还没有实例，可前往版本库安装。" : "可从概览选择实例或继续游玩。"));
 
-        var dialog = Dialog("可以开始了", summary, primary: "进入启动器", secondary: "再看一遍页面介绍");
-        if (await SafeShowAsync(dialog) == ContentDialogResult.Secondary)
-            await RunTourAsync();
+            var dialog = Dialog("可以开始了", summary, primary: empty ? "安装第一个实例" : "返回概览",
+                secondary: "再看一遍页面介绍", close: empty ? "先去概览" : null);
+            var result = await SafeShowAsync(dialog);
+            if (result == ContentDialogResult.Secondary) { await RunTourAsync(); continue; }
+            if (result == ContentDialogResult.Primary && empty) _window.NavigateTo("versions", "first-install");
+            else _window.NavigateTo("overview");
+            return;
+        }
     }
 
     // ================= 小工具 =================

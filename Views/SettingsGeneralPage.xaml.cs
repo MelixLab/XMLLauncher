@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -16,13 +16,27 @@ public sealed partial class SettingsGeneralPage : Page
     private sealed class JavaOption
     {
         public JavaInfo? Info { get; init; }
-        public override string ToString() => Info is null
-            ? "自动选择（按版本需求）"
-            : Info.Major == 0 ? $"已配置（未检测到） · {Info.Home}"
-            : $"Java {Info.Major} · {Info.Arch} · {Info.Home}";
+        public string? ConfiguredHome { get; init; }
+        public bool Discovered { get; init; }
+        public string? Home => ConfiguredHome ?? Info?.Home;
+        public override string ToString() => Info is not null ? $"Java {Info.Major} · {Info.Arch} · {Home}"
+            : Home is null ? "自动选择（按版本需求）" : $"已配置（无法验证） · {Home}";
+
+        public bool Matches(string setting, string? probedHome)
+        {
+            var comparison = StringComparison.OrdinalIgnoreCase;
+            if (string.Equals(Home, setting, comparison)) return true;
+            if (Info is null) return false;
+            var path = setting.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
+            return string.Equals(Info.Home, probedHome ?? path, comparison)
+                || string.Equals(Path.Combine(Info.Home, "bin", "java.exe"), path, comparison)
+                || string.Equals(Path.Combine(Info.Home, "bin", "javaw.exe"), path, comparison);
+        }
     }
 
     private bool _loading = true;
+    private int _javaRefresh;
+    private List<JavaOption> _javaOptions = [new()];
     private string _savedPlayerName = "";
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _saveTimer;
     private bool _savePending;
@@ -42,10 +56,17 @@ public sealed partial class SettingsGeneralPage : Page
         WidthBox.Value = s.GameWidth;
         HeightBox.Value = s.GameHeight;
         FullscreenSwitch.IsOn = s.Fullscreen;
-        RefreshJavaList();
-        RefreshImportList();
+        LaunchPolicy.SelectedIndex = (int)s.AfterLaunchPolicy;
+        BeforeBackup.IsChecked = s.BackupBeforeLaunch;
+        AfterBackup.IsChecked = s.BackupAfterNormalExit;
+        BackupCount.Value = Math.Max(1, s.AutoBackupsToKeep);
         _loading = false;
-        Unloaded += (_, _) => FlushPendingSave();
+        Loaded += async (_, _) => await RefreshJavaListAsync();
+        Unloaded += (_, _) =>
+        {
+            _javaRefresh++;
+            FlushPendingSave();
+        };
     }
 
     private void EnvironmentCards_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -79,124 +100,72 @@ public sealed partial class SettingsGeneralPage : Page
         };
     }
 
-    private void RefreshImportList()
+    private async Task RefreshJavaListAsync(bool scan = true, bool notify = false)
     {
-        ImportHost.Children.Clear();
-
-        var candidates = ImportService.DetectCandidates();
-        if (candidates.Count == 0)
-        {
-            ImportHost.Children.Add(new TextBlock
-            {
-                Text = "没找到常见的 .minecraft 目录。用下面的「选择其它文件夹」手动指定。",
-                TextWrapping = TextWrapping.Wrap,
-                Style = (Style)Application.Current.Resources["CaptionTextStyle"]
-            });
-            return;
-        }
-
-        foreach (var dir in candidates)
-        {
-            var row = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 0, 0, 0) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var text = new TextBlock
-            {
-                Text = dir,
-                FontSize = 13,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Foreground = ThemeService.Brush("SecondaryTextBrush")
-            };
-
-            ToolTipService.SetToolTip(text, dir);
-            var button = new Button { Content = "导入" };
-            string captured = dir;
-            button.Click += async (_, _) => await RunImportAsync(captured);
-            Grid.SetColumn(button, 1);
-
-            row.Children.Add(text);
-            row.Children.Add(button);
-            ImportHost.Children.Add(row);
-        }
-    }
-
-    private void RefreshImport_Click(object sender, RoutedEventArgs e) => RefreshImportList();
-
-    private async void ChooseImportDir_Click(object sender, RoutedEventArgs e)
-    {
+        int refresh = ++_javaRefresh;
+        var home = AppState.Settings.JavaHome;
+        JavaBox.IsEnabled = false;
+        JavaStatus.Text = "正在检测 Java…";
         try
         {
-            var picker = new Windows.Storage.Pickers.FolderPicker();
-            WinRT.Interop.InitializeWithWindow.Initialize(picker,
-                WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance!));
-            picker.FileTypeFilter.Add("*");
+            var (detected, runtime) = await Task.Run(() => (scan ? JavaService.Detect(true) : null, JavaService.Probe(home)));
+            if (refresh != _javaRefresh) return;
 
-            var folder = await picker.PickSingleFolderAsync();
-            if (folder is null) return;
-
-            if (!ImportService.LooksLikeGameDir(folder.Path))
+            if (detected is not null)
             {
-                MainWindow.Instance?.Toast("这个文件夹看起来不是 Minecraft 游戏目录（没有 versions / saves / options.txt）", true);
-                return;
+                _javaOptions = [new()];
+                _javaOptions.AddRange(detected.Select(j => new JavaOption { Info = j, Discovered = true }));
+            }
+            var selected = _javaOptions[0];
+            if (!string.IsNullOrWhiteSpace(home))
+            {
+                int index = _javaOptions.FindIndex(option => option.Matches(home, runtime?.Home));
+                selected = new JavaOption
+                {
+                    ConfiguredHome = home,
+                    Info = runtime,
+                    Discovered = index >= 0 && _javaOptions[index].Discovered
+                };
+                if (index >= 0) _javaOptions[index] = selected;
+                else _javaOptions.Add(selected);
             }
 
-            await RunImportAsync(folder.Path);
-        }
-        catch (Exception ex)
-        {
-            Log.Error("Import", ex);
-            MainWindow.Instance?.Toast("选择目录失败：" + ex.Message, true);
-        }
-    }
-
-    private async Task RunImportAsync(string sourceDir)
-    {
-        try
-        {
-            MainWindow.Instance?.Toast("开始导入，文件多的话要等一会儿");
-            var progress = new Progress<string>(m => Log.Info("导入：" + m));
-            var result = await Task.Run(() => ImportService.ImportAsync(sourceDir, progress, default));
-
-            RefreshImportList();
-            MainWindow.Instance?.Toast(result.Summary);
-        }
-        catch (Exception ex)
-        {
-            Log.Error("Import", ex);
-            MainWindow.Instance?.Toast("导入失败：" + ex.Message.Split('\n')[0], true);
-        }
-    }
-
-    private void RefreshJavaList()
-    {
-        bool wasLoading = _loading;
-        _loading = true;
-        try
-        {
-            var javas = JavaService.Detect(true);
-            var items = new List<JavaOption> { new() };
-            items.AddRange(javas.Select(j => new JavaOption { Info = j }));
-
-            var keep = JavaBox.SelectedItem is JavaOption selected ? selected.Info?.Home : AppState.Settings.JavaHome;
-            if (!string.IsNullOrWhiteSpace(keep) && !items.Any(o => o.Info?.Home.Equals(keep, StringComparison.OrdinalIgnoreCase) == true))
-                items.Add(new JavaOption { Info = new JavaInfo { Home = keep } });
-            UiList.Fill(JavaBox, items);
-            JavaBox.SelectedItem = string.IsNullOrWhiteSpace(keep)
-                ? items[0]
-                : items.FirstOrDefault(o => o.Info is not null && o.Info.Home.Equals(keep, StringComparison.OrdinalIgnoreCase)) ?? items[0];
+            bool wasLoading = _loading;
+            _loading = true;
+            try
+            {
+                UiList.Fill(JavaBox, _javaOptions);
+                JavaBox.SelectedItem = selected;
+            }
+            finally { _loading = wasLoading; }
             UpdateJavaSummary();
+            if (notify)
+            {
+                int count = _javaOptions.Count(option => option.Info is not null);
+                MainWindow.Instance?.Toast(count > 0 ? $"检测到 {count} 个 Java 运行时" : "没有检测到 Java");
+            }
         }
-        finally { _loading = wasLoading; }
+        catch (Exception ex)
+        {
+            if (refresh != _javaRefresh) return;
+            JavaSummary.Text = string.IsNullOrWhiteSpace(home) ? "按版本自动选择" : "自定义运行时";
+            JavaDetails.Text = "";
+            JavaPath.Text = home ?? "";
+            ToolTipService.SetToolTip(JavaPath, JavaPath.Text);
+            JavaStatus.Text = $"Java 检测失败：{ex.Message}";
+        }
+        finally
+        {
+            if (refresh == _javaRefresh) JavaBox.IsEnabled = true;
+        }
     }
 
     private void UpdateJavaSummary()
     {
-        var selected = (JavaBox.SelectedItem as JavaOption)?.Info;
-        var detected = JavaService.Detect();
-        if (selected is null)
+        var selected = JavaBox.SelectedItem as JavaOption;
+        if (selected?.Home is null)
         {
+            var detected = _javaOptions.Where(o => o.Discovered).Select(o => o.Info).OfType<JavaInfo>().ToList();
             JavaSummary.Text = "按版本自动选择";
             JavaDetails.Text = detected.Count == 0
                 ? "根据游戏要求匹配合适的运行时。"
@@ -206,10 +175,11 @@ public sealed partial class SettingsGeneralPage : Page
         }
         else
         {
-            JavaSummary.Text = selected.Major > 0 ? $"Java {selected.Major}" : "自定义运行时";
-            JavaDetails.Text = selected.Major > 0 ? $"{selected.Version} · {selected.Arch}" : "保留已配置的 Java 路径。";
+            var info = selected.Info;
+            JavaSummary.Text = info is null ? "自定义运行时" : $"Java {info.Major}";
+            JavaDetails.Text = info is null ? "保留已配置的 Java 路径。" : $"{info.Version} · {info.Arch}";
             JavaPath.Text = selected.Home;
-            JavaStatus.Text = selected.Major > 0 ? "已检测到此运行时" : "未检测到此路径，请检查安装位置";
+            JavaStatus.Text = info is null ? "无法验证此 Java，请检查路径及 bin\\java.exe" : "已验证此运行时";
         }
         ToolTipService.SetToolTip(JavaPath, JavaPath.Text);
     }
@@ -250,14 +220,27 @@ public sealed partial class SettingsGeneralPage : Page
                 WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance));
 
             var folder = await picker.PickSingleFolderAsync();
-            if (folder is null) return;
+            if (folder is null || _importCancellation != null) return;
 
-            Paths.GameDir = folder.Path;
-            AppState.Settings.GameDir = folder.Path;
-            SettingsService.Save();
+            var oldDirectory = Paths.GameDir;
+            var oldSetting = AppState.Settings.GameDir;
+            try
+            {
+                Paths.GameDir = folder.Path;
+                AppState.Settings.GameDir = Paths.GameDir;
+                if (!SettingsService.TrySave()) throw new IOException("无法保存游戏目录设置。");
+            }
+            catch
+            {
+                AppState.Settings.GameDir = oldSetting;
+                Paths.GameDir = oldDirectory;
+                throw;
+            }
+            ClearImportPreview();
+            ImportHost.Children.Clear();
             AppState.RefreshInstalled();
             UpdateDirectorySummary();
-            MainWindow.Instance?.Toast("游戏目录已切换");
+            MainWindow.Instance?.Toast("已切换游戏目录");
         }
         catch (Exception ex)
         {
@@ -265,11 +248,9 @@ public sealed partial class SettingsGeneralPage : Page
         }
     }
 
-    private void RescanJava_Click(object sender, RoutedEventArgs e)
+    private async void RescanJava_Click(object sender, RoutedEventArgs e)
     {
-        RefreshJavaList();
-        var count = JavaService.Detect().Count;
-        MainWindow.Instance?.Toast(count > 0 ? $"检测到 {count} 个 Java 运行时" : "没有检测到 Java");
+        if (JavaBox.IsEnabled) await RefreshJavaListAsync(notify: true);
     }
 
     private static string PlayerName(string text) => string.IsNullOrWhiteSpace(text) ? "Steve" : text.Trim();
@@ -298,12 +279,13 @@ public sealed partial class SettingsGeneralPage : Page
         MainWindow.Instance?.Toast("已保存");
     }
 
-    private void Java_Changed(object sender, SelectionChangedEventArgs e)
+    private async void Java_Changed(object sender, SelectionChangedEventArgs e)
     {
-        if (_loading) return;
-        UpdateJavaSummary();
-        AppState.Settings.JavaHome = (JavaBox.SelectedItem as JavaOption)?.Info?.Home;
+        if (_loading || JavaBox.SelectedItem is not JavaOption selected) return;
+        AppState.Settings.JavaHome = selected.Home;
         ScheduleSave();
+        if (selected.Home is null) UpdateJavaSummary();
+        else await RefreshJavaListAsync(scan: false);
     }
 
     private void Fullscreen_Toggled(object sender, RoutedEventArgs e)
@@ -318,6 +300,37 @@ public sealed partial class SettingsGeneralPage : Page
         if (_loading || double.IsNaN(e.NewValue)) return;
         if (sender == WidthBox) AppState.Settings.GameWidth = (int)e.NewValue;
         else AppState.Settings.GameHeight = (int)e.NewValue;
+        ScheduleSave();
+    }
+
+    private void PolicyChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || LaunchPolicy.SelectedIndex < 0) return;
+        var settings = AppState.Settings;
+        var previous = settings.AfterLaunchPolicy;
+        var selected = (AfterLaunchPolicy)LaunchPolicy.SelectedIndex;
+        if (selected == previous) return;
+        settings.AfterLaunchPolicy = selected;
+        if (SettingsService.TrySave()) return;
+        settings.AfterLaunchPolicy = previous;
+        LaunchPolicy.SelectedIndex = (int)previous;
+        MainWindow.Instance?.Toast("无法保存启动偏好，请检查配置目录权限。", true);
+    }
+
+    private void BackupChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        AppState.Settings.BackupBeforeLaunch = BeforeBackup.IsChecked == true;
+        AppState.Settings.BackupAfterNormalExit = AfterBackup.IsChecked == true;
+        ScheduleSave();
+    }
+
+    private void BackupCount_Changed(NumberBox sender, NumberBoxValueChangedEventArgs e)
+    {
+        if (_loading) return;
+        int count = double.IsFinite(e.NewValue) ? (int)Math.Clamp(Math.Round(e.NewValue), 1, int.MaxValue) : Math.Max(1, AppState.Settings.AutoBackupsToKeep);
+        sender.Value = count;
+        AppState.Settings.AutoBackupsToKeep = count;
         ScheduleSave();
     }
 

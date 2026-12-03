@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
@@ -23,6 +23,10 @@
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant())</RuntimeIdentifier>
     <PublishProfile Condition="Exists('Properties\PublishProfiles\win-$(Platform).pubxml')">win-$(Platform).pubxml</PublishProfile>
     <UseWinUI>true</UseWinUI>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <!-- Program runs the selected SDK initializers only on the graphical entry path. -->
+    <WindowsAppSdkAutoInitialize>false</WindowsAppSdkAutoInitialize>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
     <EnableMsixTooling>true</EnableMsixTooling>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -33,9 +37,29 @@
     <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
   </PropertyGroup>
 
+  <Target Name="SelectLauncherUiInitializers" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <DefineConstants Condition="'$(WindowsAppSdkBootstrapInitialize)' == 'true'">$(DefineConstants);XML_SDK_BOOTSTRAP</DefineConstants>
+      <DefineConstants Condition="'$(WindowsAppSdkDeploymentManagerInitialize)' == 'true'">$(DefineConstants);XML_SDK_DEPLOYMENT</DefineConstants>
+      <DefineConstants Condition="'$(WindowsAppSdkUndockedRegFreeWinRTInitialize)' == 'true'">$(DefineConstants);XML_SDK_REGFREE</DefineConstants>
+      <DefineConstants Condition="'$(WindowsAppSdkCompatibilityInitialize)' == 'true'">$(DefineConstants);XML_SDK_COMPATIBILITY</DefineConstants>
+    </PropertyGroup>
+  </Target>
+
   <ItemGroup>
     <!-- 公开文件清单：新增运行资源或公开文档时显式登记，禁止递归复制本地资料。 -->
     <LauncherAsset Include="Assets\AppIcon.ico" />
+    <LauncherAsset Include="Assets\Launch\xml\launcher\SessionMain.class" />
+    <LauncherAsset Include="Assets\Launch\first-window.jar" />
+    <LauncherAsset Include="Assets\Launch\early-present.jar" />
+    <LauncherAsset Include="Assets\Launch\glfw\win-x64\glfw.dll"
+                   Condition="'$(RuntimeIdentifier)' == 'win-x64'" />
+    <LauncherAsset Include="Assets\Launch\glfw\win-x64\GLFW-LICENSE.txt"
+                   Condition="'$(RuntimeIdentifier)' == 'win-x64'" />
+    <LauncherAsset Include="Assets\Launch\glfw\3.4.1\win-x64\glfw.dll"
+                   Condition="'$(RuntimeIdentifier)' == 'win-x64'" />
+    <LauncherAsset Include="Assets\Launch\glfw\3.4.1\win-x64\GLFW-LICENSE.txt"
+                   Condition="'$(RuntimeIdentifier)' == 'win-x64'" />
     <LauncherAsset Include="Assets\Blocks\anvil.png" />
     <LauncherAsset Include="Assets\Blocks\book.png" />
     <LauncherAsset Include="Assets\Blocks\clock.png" />

@@ -16,6 +16,7 @@ public sealed partial class SettingsAdvancedPage : Page
     public SettingsAdvancedPage()
     {
         InitializeComponent();
+        Loaded += (_, _) => LoadNetworkSettings();
         var s = AppState.Settings;
         JvmArgsBox.Text = s.ExtraJvmArgs ?? "";
         GameArgsBox.Text = s.ExtraGameArgs ?? "";
@@ -24,6 +25,57 @@ public sealed partial class SettingsAdvancedPage : Page
         _loading = false;
         UpdateSaveButtons();
         AboutText.Text = $"XML Minecraft Launcher {RemoteService.DisplayVersion} · WinUI 3\n配置目录：{Paths.AppData}";
+    }
+
+    private bool _readingNetwork = true;
+
+    private void LoadNetworkSettings()
+    {
+        _readingNetwork = true;
+        try
+        {
+            DownloadSourceBox.SelectedIndex = Endpoints.UseMirror ? 1 : 0;
+            DownloadLimitBox.Value = Http.TransferLimit;
+            RefreshNetworkDiagnostics();
+        }
+        finally { _readingNetwork = false; }
+    }
+
+    private void DownloadSource_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_readingNetwork || DownloadSourceBox.SelectedIndex < 0) return;
+        bool previous = AppState.Settings.UseMirror;
+        AppState.Settings.UseMirror = DownloadSourceBox.SelectedIndex == 1;
+        if (SettingsService.TrySave()) Endpoints.UseMirror = AppState.Settings.UseMirror;
+        else { AppState.Settings.UseMirror = previous; MainWindow.Instance?.Toast("下载源未能保存。", true); }
+        LoadNetworkSettings();
+    }
+
+    private void DownloadLimit_Changed(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_readingNetwork) return;
+        if (double.IsFinite(args.NewValue))
+        {
+            int previous = AppState.Settings.DownloadThreads;
+            AppState.Settings.DownloadThreads = Math.Clamp((int)Math.Round(args.NewValue), 1, 32);
+            if (!SettingsService.TrySave()) { AppState.Settings.DownloadThreads = previous; MainWindow.Instance?.Toast("传输并发上限未能保存。", true); }
+        }
+        LoadNetworkSettings();
+    }
+
+    private void RefreshNetwork_Click(object sender, RoutedEventArgs e) => LoadNetworkSettings();
+
+    private void RefreshNetworkDiagnostics()
+    {
+        var source = new Uri(Endpoints.ManifestUrl);
+        string proxy;
+        try
+        {
+            var configured = System.Net.Http.HttpClient.DefaultProxy;
+            proxy = configured.IsBypassed(source) ? "直连" : configured.GetProxy(source)?.Host ?? "直连";
+        }
+        catch (Exception ex) { proxy = ex.Message; }
+        NetworkDiagnostics.Text = $"版本清单来源　{source.Host}\n最近响应来源　{Http.LastHost ?? "尚无记录"}\n文件连接上限　{Http.TransferLimit}\n本机时间　{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}\n清单代理　{proxy}\n证书验证　系统信任链\n最近 TLS 错误　{Http.LastTlsProblem ?? "尚无记录"}";
     }
 
     private static string NormalizeArgs(string? text) => text?.Trim() ?? "";

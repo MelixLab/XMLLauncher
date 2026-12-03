@@ -56,15 +56,60 @@ public readonly record struct DownloadTick(
     string CurrentFile,
     string Stage);
 
+internal sealed class DownloadFileException(string fileId, string? sourceHost, string detail, Exception inner)
+    : IOException(detail, inner)
+{
+    internal string FileId { get; } = fileId;
+    internal string? SourceHost { get; } = sourceHost;
+}
+
 public static class Http
 {
-    public static readonly HttpClient Client = Create();
+    internal static int TransferLimit => Math.Clamp(AppState.Settings.DownloadThreads, 1, 32);
+    private static string? _lastHost;
+    private static string? _lastTlsProblem;
+    internal static string? LastHost => Volatile.Read(ref _lastHost);
+    internal static string? LastTlsProblem => Volatile.Read(ref _lastTlsProblem);
 
-    private static HttpClient Create()
+    internal static void ObserveSource(string host) => Volatile.Write(ref _lastHost, host);
+
+    internal static string? TlsProblem(string url, Exception error)
+    {
+        if (error is not HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } &&
+            error.GetBaseException() is not System.Security.Authentication.AuthenticationException) return null;
+        string host = Uri.TryCreate(url, UriKind.Absolute, out var address) ? address.Host : "";
+        string detail = $"{host} 的 TLS 身份验证失败。{error.GetBaseException().Message} 请核对系统时间、系统代理、证书链与所选下载源。";
+        Volatile.Write(ref _lastTlsProblem, detail);
+        return detail;
+    }
+
+    // All launcher processes on this account contend for the same numbered transfer permits.
+    // Live handles are released by the OS on exit. Metadata requests do not occupy file slots.
+    internal static async ValueTask<IDisposable> TakeTransferSlotAsync(CancellationToken ct)
+    {
+        string dir = Path.Combine(RootAccess.LeaseDirectory, "transfer-slots");
+        Directory.CreateDirectory(dir);
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            int limit = TransferLimit;
+            for (int i = 0; i < limit; i++)
+            {
+                try { return new FileStream(Path.Combine(dir, i.ToString()), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33) { }
+            }
+            await Task.Delay(80, ct).ConfigureAwait(false);
+        }
+    }
+
+    public static readonly HttpClient Client = Create(true);
+    internal static readonly HttpClient TransferClient = Create(false);
+
+    private static HttpClient Create(bool decompress)
     {
         var handler = new SocketsHttpHandler
         {
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            AutomaticDecompression = decompress ? DecompressionMethods.GZip | DecompressionMethods.Deflate : DecompressionMethods.None,
             MaxConnectionsPerServer = 64,
             EnableMultipleHttp2Connections = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(6),
@@ -160,26 +205,46 @@ public static class Http
 #endif
 
     /// <summary>GET 文本，自动走镜像并重试</summary>
-    public static async Task<string> GetStringAsync(string url, CancellationToken ct, int retries = 3)
+    public static Task<string> GetStringAsync(string url, CancellationToken ct, int retries = 3) =>
+        GetTextAsync(Endpoints.Mirror(url), Path.GetFileName(new Uri(url).AbsolutePath), ct, retries);
+
+    internal static async Task<string> GetTextAsync(string target, string fileId, CancellationToken ct, int retries = 3)
     {
-        var target = Endpoints.Mirror(url);
-        Exception? last = null;
-        for (int attempt = 0; attempt < retries; attempt++)
+        var address = new Uri(target);
+        for (int attempt = 1; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
+            string host = address.Host;
+            ObserveSource(host);
             try
             {
-                using var resp = await Client.GetAsync(target, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var resp = await Client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, ct);
+                host = (resp.RequestMessage?.RequestUri ?? address).Host;
+                ObserveSource(host);
                 resp.EnsureSuccessStatusCode();
-                return await resp.Content.ReadAsStringAsync(ct);
+                using var body = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                body.CancelAfter(Client.Timeout);
+                return await resp.Content.ReadAsStringAsync(body.Token);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (Retryable(ex, ct))
             {
-                last = ex;
-                await Task.Delay(500 * (attempt + 1), ct);
+                var failure = RequestFailure(fileId, host, attempt, ex);
+                if (attempt >= retries) throw failure;
+                await Task.Delay(500 * attempt, ct);
             }
         }
-        throw new IOException($"请求失败：{target}\n{last?.Message}", last);
+    }
+
+    private static bool Retryable(Exception ex, CancellationToken ct) =>
+        !ct.IsCancellationRequested && ex is IOException or InvalidDataException or HttpRequestException or OperationCanceledException or TimeoutException;
+
+    private static DownloadFileException RequestFailure(string fileId, string host, int attempts, Exception error)
+    {
+        string reason = error is OperationCanceledException or TimeoutException || error.GetBaseException() is TimeoutException
+            ? "连接或读取响应超时"
+            : TlsProblem("https://" + host, error) ?? (error is HttpRequestException { StatusCode: { } status }
+                ? $"HTTP {(int)status}" : error.Message);
+        return new(fileId, host, $"{fileId}（{host}）尝试 {attempts} 次后失败：{reason}。可重试。", error);
     }
 
     public static async Task<T?> GetJsonAsync<T>(string url, CancellationToken ct)
@@ -193,77 +258,31 @@ public static class Http
     /// 先走镜像；镜像连不上/太慢就自动换回官方源 —— 之前只认镜像，
     /// 镜像一抽风整个安装就卡在某个文件上不动。
     /// </summary>
-    public static async Task DownloadToFileAsync(string url, string dest, Action<long>? onBytes, CancellationToken ct, int retries = 4)
+    public static Task DownloadToFileAsync(string url, string dest, Action<long>? onBytes, CancellationToken ct, int retries = 4) =>
+        DownloadFileAsync(new TaskFile(Path.GetFileName(dest), Path.GetFileName(dest), url, null), dest, onBytes, ct, retries);
+
+    internal static async Task DownloadFileAsync(TaskFile file, string dest, Action<long>? onBytes, CancellationToken ct, int retries = 4, Action<string>? sourceChanged = null)
     {
-        var targets = new List<string> { Endpoints.Mirror(url) };
-        if (Endpoints.UseMirror && !string.Equals(targets[0], url, StringComparison.OrdinalIgnoreCase))
-            targets.Add(url);
-
-        Exception? last = null;
-
-        for (int attempt = 0; attempt < retries; attempt++)
+        var url = file.Url ?? throw new IOException("此文件需要手动提供。");
+        for (int attempt = 1; ; attempt++)
         {
-            var target = targets[Math.Min(attempt, targets.Count - 1)];
-            ct.ThrowIfCancellationRequested();
+            string target = attempt == 1 ? Endpoints.Mirror(url) : url;
+            string host = new Uri(target).Host;
+            void Observe(string value) { host = value; ObserveSource(value); sourceChanged?.Invoke(value); }
             try
             {
-                var dir = Path.GetDirectoryName(dest);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-                var tmp = dest + ".part";
-
-                // 断点续传：上次留下的 .part 直接接着下，别再从头来一遍
-                long have = 0;
-                try { if (File.Exists(tmp)) have = new FileInfo(tmp).Length; } catch { have = 0; }
-
-                using (var request = new HttpRequestMessage(HttpMethod.Get, target))
-                {
-                    if (have > 0) request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(have, null);
-
-                    using var resp = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-
-                    // 服务器不认 Range（返回 200）就老实从头下
-                    if (resp.StatusCode == HttpStatusCode.OK && have > 0)
-                    {
-                        have = 0;
-                        try { File.Delete(tmp); } catch { }
-                    }
-                    else if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && have > 0)
-                    {
-                        // 已经下完了，只是没改名
-                        if (File.Exists(dest)) File.Delete(dest);
-                        File.Move(tmp, dest);
-                        return;
-                    }
-
-                    resp.EnsureSuccessStatusCode();
-
-                    await using var src = await resp.Content.ReadAsStreamAsync(ct);
-                    await using var fs = new FileStream(tmp, have > 0 ? FileMode.Append : FileMode.Create,
-                        FileAccess.Write, FileShare.None, 65536, true);
-
-                    var buffer = new byte[65536];
-                    int read;
-                    while ((read = await src.ReadAsync(buffer, ct)) > 0)
-                    {
-                        await fs.WriteAsync(buffer.AsMemory(0, read), ct);
-                        onBytes?.Invoke(read);
-                    }
-                }
-
-                if (File.Exists(dest)) File.Delete(dest);
-                File.Move(tmp, dest);
+                using var slot = await TakeTransferSlotAsync(ct).ConfigureAwait(false);
+                Observe(host);
+                await VerifiedTransfer.FetchAsync(TransferClient, target, dest, file, onBytes, ct, Observe).ConfigureAwait(false);
                 return;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (Retryable(ex, ct))
             {
-                last = ex;
-                // ★ 不删 .part：留着下次接着下，几百 MB 的包断一次不至于白下
-                await Task.Delay(250 * (attempt + 1), ct);
+                var failure = RequestFailure(file.FileId, host, attempt, ex);
+                if (attempt >= retries) throw failure;
             }
+            await Task.Delay(250 * attempt, ct).ConfigureAwait(false);
         }
-
-        throw new IOException($"下载失败：{Path.GetFileName(dest)}\n{last?.Message}", last);
     }
 
     public static string ComputeSha1(string path)
@@ -308,17 +327,18 @@ public sealed class BatchDownloader
                 if (fi.Exists && (it.Size <= 0 || fi.Length == it.Size))
                 {
                     ok = true;
-                    if (VerifyExisting && !string.IsNullOrEmpty(it.Sha1) && fi.Length == it.Size)
+                    if (VerifyExisting && !string.IsNullOrEmpty(it.Sha1))
                         ok = string.Equals(Http.ComputeSha1(it.Dest), it.Sha1, StringComparison.OrdinalIgnoreCase);
                 }
-                else if (fi.Exists)
-                {
-                    fi.Delete();
-                }
+
             }
             catch { ok = false; }
 
-            if (ok) continue;
+            if (ok)
+            {
+                if (it.ExtractTo != null) NativeExtractor.Extract(it.Dest, it.ExtractTo, it.ExcludeFromExtract);
+                continue;
+            }
 
             todo.Add(it);
             totalBytes += Math.Max(0, it.Size);
@@ -355,7 +375,7 @@ public sealed class BatchDownloader
                 Volatile.Write(ref current, item.Label);
                 Volatile.Write(ref currentStage, item.Stage);
 
-                await Http.DownloadToFileAsync(item.Url, item.Dest, n =>
+                await Http.DownloadFileAsync(new TaskFile(item.Label, item.Label, item.Url, item.Size > 0 ? item.Size : null, item.Sha1), item.Dest, n =>
                 {
                     Interlocked.Add(ref doneBytes, n);
                     var now = sw.ElapsedMilliseconds;
@@ -370,14 +390,7 @@ public sealed class BatchDownloader
 
                 if (item.ExtractTo is not null)
                 {
-                    try
-                    {
-                        NativeExtractor.Extract(item.Dest, item.ExtractTo, item.ExcludeFromExtract);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warn($"解压 natives 失败 {item.Dest}: {ex.Message}");
-                    }
+                    NativeExtractor.Extract(item.Dest, item.ExtractTo, item.ExcludeFromExtract);
                 }
 
                 var done = Interlocked.Increment(ref doneFiles);
@@ -416,23 +429,21 @@ public sealed class BatchDownloader
 
 public static class NativeExtractor
 {
+    internal static bool Include(ZipArchiveEntry entry, List<string>? excludes) =>
+        entry.Name.Length != 0 && !entry.FullName.StartsWith("META-INF/", StringComparison.OrdinalIgnoreCase) &&
+        !(excludes?.Any(prefix => entry.FullName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ?? false);
+
     public static void Extract(string zipPath, string targetDir, List<string>? excludes)
     {
         Directory.CreateDirectory(targetDir);
-        using var zip = System.IO.Compression.ZipFile.OpenRead(zipPath);
-        foreach (var entry in zip.Entries)
+        var root = RootAccess.Inspect(targetDir);
+        using var zip = ZipFile.OpenRead(zipPath);
+        foreach (var entry in zip.Entries.Where(e => Include(e, excludes)))
         {
-            if (string.IsNullOrEmpty(entry.Name)) continue; // 目录
-            if (excludes is not null)
-            {
-                bool skip = excludes.Any(e => e.EndsWith("/") && entry.FullName.StartsWith(e, StringComparison.OrdinalIgnoreCase));
-                if (skip) continue;
-            }
-            var name = Path.GetFileName(entry.FullName);
-            if (name.Contains("META-INF", StringComparison.OrdinalIgnoreCase)) continue;
-            var dest = Path.Combine(targetDir, name);
-            if (File.Exists(dest)) continue;
-            entry.ExtractToFile(dest, true);
+            string dest = RootAccess.Child(root, RootAccess.Segment(entry.Name));
+            string temp = Path.Combine(targetDir, Guid.NewGuid().ToString("N") + ".tmp");
+            try { entry.ExtractToFile(temp); File.Move(temp, dest, true); }
+            finally { File.Delete(temp); }
         }
     }
 }

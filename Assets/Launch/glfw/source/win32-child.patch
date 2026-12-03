@@ -1,0 +1,354 @@
+--- a/src/win32_platform.h
++++ b/src/win32_platform.h
+@@ -456,6 +456,8 @@
+     _GLFWwindow*        disabledCursorWindow;
+     // The window the cursor is captured in
+     _GLFWwindow*        capturedCursorWindow;
++    WCHAR               xmlSessionProperty[64];
++    RECT                lastCaptureRect;
+     RAWINPUT*           rawInput;
+     int                 rawInputSize;
+     UINT                mouseTrailSize;
+--- a/src/win32_init.c
++++ b/src/win32_init.c
+@@ -683,8 +683,27 @@
+     return GLFW_TRUE;
+ }
+
++// XMLLauncher cooperative child ABI 1. Read only the per-launch session selector.
++static void initXmlSession(void)
++{
++    static const WCHAR prefix[] = L"XMLLauncher.GameHost.";
++    WCHAR session[33];
++    if (GetEnvironmentVariableW(L"XML_LAUNCHER_HOST_SESSION", session, 33) != 32)
++        return;
++    for (int i = 0; i < 32; i++)
++    {
++        if (!(session[i] >= L'0' && session[i] <= L'9') &&
++            !(session[i] >= L'a' && session[i] <= L'f'))
++            return;
++    }
++    memcpy(_glfw.win32.xmlSessionProperty, prefix, sizeof(prefix) - sizeof(WCHAR));
++    memcpy(_glfw.win32.xmlSessionProperty + sizeof(prefix) / sizeof(WCHAR) - 1,
++           session, sizeof(session));
++}
++
+ int _glfwInitWin32(void)
+ {
++    initXmlSession();
+     if (!loadLibraries())
+         return GLFW_FALSE;
+
+--- a/src/win32_window.c
++++ b/src/win32_window.c
+@@ -37,6 +37,28 @@
+ #include <windowsx.h>
+ #include <shellapi.h>
+
++// XMLLauncher cooperative child ABI 1. The launcher alone attaches a hidden
++// window, marks it, sizes it and chooses its sibling order before acknowledging.
++__declspec(dllexport) int xmlLauncherGlfwChildAbi(void)
++{
++    return 1;
++}
++
++static HWND xmlHost(HWND child)
++{
++    DWORD pid = 0;
++    if (!_glfw.win32.xmlSessionProperty[0] || !child ||
++        !(GetWindowLongW(child, GWL_STYLE) & WS_CHILD) ||
++        GetPropW(child, _glfw.win32.xmlSessionProperty) != (HANDLE) 1)
++        return NULL;
++
++    HWND parent = GetAncestor(child, GA_PARENT);
++    if (!parent || parent != GetAncestor(child, GA_ROOT) ||
++        !GetWindowThreadProcessId(parent, &pid) || pid == GetCurrentProcessId())
++        return NULL;
++    return parent;
++}
++
+ // Returns the window style for the specified window
+ //
+ static DWORD getWindowStyle(const _GLFWwindow* window)
+@@ -242,10 +264,12 @@
+ static void captureCursor(_GLFWwindow* window)
+ {
+     RECT clipRect;
+-    GetClientRect(window->win32.handle, &clipRect);
+-    ClientToScreen(window->win32.handle, (POINT*) &clipRect.left);
+-    ClientToScreen(window->win32.handle, (POINT*) &clipRect.right);
+-    ClipCursor(&clipRect);
++    if (!GetClientRect(window->win32.handle, &clipRect) || IsRectEmpty(&clipRect) ||
++        !ClientToScreen(window->win32.handle, (POINT*) &clipRect.left) ||
++        !ClientToScreen(window->win32.handle, (POINT*) &clipRect.right))
++        return;
++    if (ClipCursor(&clipRect))
++        _glfw.win32.lastCaptureRect = clipRect;
+     _glfw.win32.capturedCursorWindow = window;
+ }
+
+@@ -826,6 +850,12 @@
+             if (uMsg == WM_LBUTTONDOWN || uMsg == WM_RBUTTONDOWN ||
+                 uMsg == WM_MBUTTONDOWN || uMsg == WM_XBUTTONDOWN)
+             {
++                // A GLFW child handles client button events without DefWindowProc.
++                // Restore keyboard focus before Minecraft processes the menu click.
++                HWND host = xmlHost(hWnd);
++                if (host && GetActiveWindow() == host && GetFocus() != hWnd)
++                    SetFocus(hWnd);
++
+                 action = GLFW_PRESS;
+             }
+             else
+@@ -1186,7 +1216,7 @@
+
+             // Resize windowed mode windows that either permit rescaling or that
+             // need it to compensate for non-client area scaling
+-            if (!window->monitor &&
++            if (!window->monitor && !xmlHost(hWnd) &&
+                 (window->win32.scaleToMonitor ||
+                  _glfwIsWindows10Version1703OrGreaterWin32()))
+             {
+@@ -1607,6 +1637,9 @@
+
+ void _glfwSetWindowPosWin32(_GLFWwindow* window, int xpos, int ypos)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     RECT rect = { xpos, ypos, xpos, ypos };
+
+     if (_glfwIsWindows10Version1607OrGreaterWin32())
+@@ -1638,6 +1671,9 @@
+
+ void _glfwSetWindowSizeWin32(_GLFWwindow* window, int width, int height)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     if (window->monitor)
+     {
+         if (window->monitor->window == window)
+@@ -1672,6 +1708,9 @@
+                                    int minwidth, int minheight,
+                                    int maxwidth, int maxheight)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     RECT area;
+
+     if ((minwidth == GLFW_DONT_CARE || minheight == GLFW_DONT_CARE) &&
+@@ -1689,6 +1728,9 @@
+
+ void _glfwSetWindowAspectRatioWin32(_GLFWwindow* window, int numer, int denom)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     RECT area;
+
+     if (numer == GLFW_DONT_CARE || denom == GLFW_DONT_CARE)
+@@ -1748,16 +1790,25 @@
+
+ void _glfwIconifyWindowWin32(_GLFWwindow* window)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     ShowWindow(window->win32.handle, SW_MINIMIZE);
+ }
+
+ void _glfwRestoreWindowWin32(_GLFWwindow* window)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     ShowWindow(window->win32.handle, SW_RESTORE);
+ }
+
+ void _glfwMaximizeWindowWin32(_GLFWwindow* window)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     if (IsWindowVisible(window->win32.handle))
+         ShowWindow(window->win32.handle, SW_MAXIMIZE);
+     else
+@@ -1766,7 +1817,11 @@
+
+ void _glfwShowWindowWin32(_GLFWwindow* window)
+ {
+-    ShowWindow(window->win32.handle, SW_SHOWNA);
++    if (xmlHost(window->win32.handle))
++        SetWindowPos(window->win32.handle, NULL, 0, 0, 0, 0,
++                     SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE);
++    else
++        ShowWindow(window->win32.handle, SW_SHOWNA);
+ }
+
+ void _glfwHideWindowWin32(_GLFWwindow* window)
+@@ -1781,6 +1836,13 @@
+
+ void _glfwFocusWindowWin32(_GLFWwindow* window)
+ {
++    HWND host = xmlHost(window->win32.handle);
++    if (host)
++    {
++        if (GetActiveWindow() == host)
++            SetFocus(window->win32.handle);
++        return;
++    }
+     BringWindowToTop(window->win32.handle);
+     SetForegroundWindow(window->win32.handle);
+     SetFocus(window->win32.handle);
+@@ -1792,6 +1854,9 @@
+                                 int width, int height,
+                                 int refreshRate)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     if (window->monitor == monitor)
+     {
+         if (monitor)
+@@ -1898,6 +1963,9 @@
+
+ GLFWbool _glfwWindowFocusedWin32(_GLFWwindow* window)
+ {
++    HWND host = xmlHost(window->win32.handle);
++    if (host)
++        return GetActiveWindow() == host && GetFocus() == window->win32.handle;
+     return window->win32.handle == GetActiveWindow();
+ }
+
+@@ -1950,16 +2018,25 @@
+
+ void _glfwSetWindowResizableWin32(_GLFWwindow* window, GLFWbool enabled)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     updateWindowStyles(window);
+ }
+
+ void _glfwSetWindowDecoratedWin32(_GLFWwindow* window, GLFWbool enabled)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     updateWindowStyles(window);
+ }
+
+ void _glfwSetWindowFloatingWin32(_GLFWwindow* window, GLFWbool enabled)
+ {
++    if (xmlHost(window->win32.handle))
++        return;
++
+     const HWND after = enabled ? HWND_TOPMOST : HWND_NOTOPMOST;
+     SetWindowPos(window->win32.handle, after, 0, 0, 0, 0,
+                  SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+@@ -2083,6 +2160,16 @@
+     //       because they change the input focus
+     // NOTE: The other half of this is in the WM_*KEY* handler in windowProc
+     handle = GetActiveWindow();
++    if (_glfw.win32.xmlSessionProperty[0])
++    {
++        HWND focus = GetFocus();
++        if (handle && xmlHost(focus) == handle)
++            handle = focus;
++        // A cross-process child shares the input queue with its foreign host.
++        // Only a window on this event thread can carry our GLFW pointer.
++        if (handle && GetWindowThreadProcessId(handle, NULL) != GetCurrentThreadId())
++            handle = NULL;
++    }
+     if (handle)
+     {
+         window = GetPropW(handle, L"GLFW");
+@@ -2111,6 +2198,16 @@
+                 _glfwInputKey(window, key, scancode, GLFW_RELEASE, getKeyMods());
+             }
+         }
++    }
++
++    window = _glfw.win32.capturedCursorWindow;
++    if (window && xmlHost(window->win32.handle) && _glfwWindowFocusedWin32(window))
++    {
++        POINT origin = { 0, 0 };
++        if (ClientToScreen(window->win32.handle, &origin) &&
++            (origin.x != _glfw.win32.lastCaptureRect.left ||
++             origin.y != _glfw.win32.lastCaptureRect.top))
++            captureCursor(window);
+     }
+
+     window = _glfw.win32.disabledCursorWindow;
+--- a/src/win32_platform.h
++++ b/src/win32_platform.h
+@@ -408,6 +408,8 @@
+     GLFWbool                            ARB_context_flush_control;
+ } _GLFWlibraryWGL;
+
++#define WM_XML_INITIAL_SIZE (WM_APP + 0x584)
++
+ // Win32-specific per-window data
+ //
+ typedef struct _GLFWwindowWin32
+@@ -429,6 +431,7 @@
+
+     // Cached size used to filter out duplicate events
+     int                 width, height;
++    GLFWbool            xmlInitialSizePending;
+
+     // The last received cursor position, regardless of source
+     int                 lastCursorPosX, lastCursorPosY;
+--- a/src/win32_window.c
++++ b/src/win32_window.c
+@@ -582,6 +582,18 @@
+
+     switch (uMsg)
+     {
++        case WM_XML_INITIAL_SIZE:
++        {
++            RECT client;
++            if (window->win32.xmlInitialSizePending && window->callbacks.size &&
++                xmlHost(hWnd) && GetClientRect(hWnd, &client))
++            {
++                window->win32.xmlInitialSizePending = GLFW_FALSE;
++                _glfwInputWindowSize(window, client.right, client.bottom);
++            }
++            return 0;
++        }
++
+         case WM_MOUSEACTIVATE:
+         {
+             // HACK: Postpone cursor disabling when the window was activated by
+@@ -1054,6 +1066,13 @@
+             {
+                 window->win32.width = width;
+                 window->win32.height = height;
++
++                // A hidden cooperative window can be fitted before its creator
++                // returns from glfwCreateWindow and registers the size callback.
++                if (window->callbacks.size)
++                    window->win32.xmlInitialSizePending = GLFW_FALSE;
++                else if (!IsWindowVisible(hWnd) && xmlHost(hWnd))
++                    window->win32.xmlInitialSizePending = GLFW_TRUE;
+
+                 _glfwInputFramebufferSize(window, width, height);
+                 _glfwInputWindowSize(window, width, height);
+--- a/src/window.c
++++ b/src/window.c
+@@ -1039,5 +1039,13 @@
+
+     _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
+     _GLFW_SWAP(GLFWwindowsizefun, window->callbacks.size, cbfun);
++#if defined(_GLFW_WIN32)
++    if (_glfw.platform.platformID == GLFW_PLATFORM_WIN32 && window->callbacks.size &&
++        window->win32.xmlInitialSizePending)
++    {
++        // Use the owning event loop, after registration has returned to the client.
++        PostMessageW(window->win32.handle, WM_XML_INITIAL_SIZE, 0, 0);
++    }
++#endif
+     return cbfun;
+ }

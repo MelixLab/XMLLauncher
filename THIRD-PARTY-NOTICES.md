@@ -17,3 +17,16 @@ source and copyright text.
 XMLLauncher consumes the published `RZeroF1.Minecraft.Projection` NuGet package.
 The package carries the D3D11 Native renderer, projection parser and the
 MinecraftRenderer and schematic-editor third-party license and source notices.
+
+## OW2 ASM
+
+The first-window and early-present Java agents each distribute OW2 ASM Core 9.7.1
+under the BSD 3-Clause license. Each JAR includes the full notice in
+`META-INF/ASM-LICENSE.txt`. The game's version manifest supplies LWJGL.
+
+Use JDK 21.0.13+9 to reproduce the agents. Each script verifies its input JARs.
+
+```text
+python Assets/Launch/first-window/build.py <javac> <maven-repository>
+python Assets/Launch/early-present/build.py <javac> <maven-repository>
+```

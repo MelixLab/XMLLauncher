@@ -1,8 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -22,106 +24,71 @@ public sealed class LaunchOptions
     public string? ExtraGameArgs { get; set; }
     public int WindowWidth { get; set; } = 925;
     public int WindowHeight { get; set; } = 520;
+    public string UserType { get; set; } = "legacy";
+    public string ClientId { get; set; } = "";
+    public string Xuid { get; set; } = "";
     public bool Fullscreen { get; set; }
-
-    /// <summary>版本隔离：游戏目录用 versions/&lt;id&gt;，存档 / mods / 配置都跟着版本走。</summary>
-    public bool Isolated { get; set; }
-
-    /// <summary>
-    /// 直连地址（如 127.0.0.1:25565）。非空时用 1.20+ 的快速加入参数，
-    /// 进游戏直接连到这个服务器，不用玩家自己去「添加服务器」。
-    /// </summary>
-    public string? QuickJoinAddress { get; set; }
 }
 
 /// <summary>启动过程中的一个阶段。Step 对应 LaunchJob.Captions 的下标（0–4）。</summary>
 public readonly record struct LaunchProgress(int Step, string Detail);
 
-public sealed class LaunchResult
+// This payload is only serialized into the private inherited recorder pipe.
+internal sealed class JavaLaunchPlan
 {
-    public Process? Process { get; set; }
-    public string CommandLine { get; set; } = "";
-    public string? LogFile { get; set; }
-
-    /// <summary>这次实际用的游戏目录（版本隔离时是 versions/&lt;id&gt;）。</summary>
-    public string GameDir { get; set; } = "";
+    public required Guid SessionId { get; init; }
+    public required string BaseVersionId { get; init; }
+    public required JavaRequirement Requirement { get; init; }
+    public required string JavaHome { get; init; }
+    public required string MainClass { get; init; }
+    public required List<string> JvmArguments { get; init; }
+    public required List<string> GameArguments { get; init; }
+    public required string Secret { get; init; }
+    public bool QuickTargetSupported { get; init; }
+    public bool EntryLogSupported { get; init; }
 }
 
 public sealed class LaunchService
 {
-    private readonly VersionService _versions = new();
-
-    /// <summary>这个版本需要哪个大版本的 Java（用于提前准备运行时）。</summary>
-    public async Task<int> RequiredJavaAsync(string versionId, CancellationToken ct)
+    internal JavaLaunchPlan Prepare(InstanceTarget target, Guid sessionId, LaunchDestination? destination,
+        ResolvedVersion resolved, JavaRequirement requirement, JavaInfo java, LaunchOptions opt, CancellationToken ct, IProgress<LaunchProgress>? progress = null)
     {
-        var resolved = await _versions.ResolveAsync(versionId, ct);
-        return resolved.Detail.JavaVersion?.MajorVersion ?? 8;
-    }
-
-    public async Task<LaunchResult> LaunchAsync(string versionId, LaunchOptions opt, CancellationToken ct,
-        IProgress<LaunchProgress>? progress = null)
-    {
-        Paths.EnsureCore();
-
+        ct.ThrowIfCancellationRequested();
+        var versionId = target.VersionId;
         void Step(int index, string detail) => progress?.Report(new LaunchProgress(index, detail));
 
         Step(1, $"读取版本 {versionId} 的信息…");
 
-        var resolved = await _versions.ResolveAsync(versionId, ct);
         var detail = resolved.Detail;
 
         Step(1, $"检查 {resolved.BaseId}.jar 与版本文件…");
 
-        var clientJar = resolved.ClientJar
-                        ?? throw new IOException($"缺少 {resolved.BaseId}.jar，请先安装原版 {resolved.BaseId}");
-
-        var requiredJava = detail.JavaVersion?.MajorVersion ?? 8;
-        Step(2, $"这个版本需要 Java {requiredJava}，正在本机查找…");
-
-        var java = JavaService.Pick(requiredJava, opt.JavaHome)
-                   ?? throw new IOException(
-                       $"这个版本需要 Java {requiredJava}，本机没有满足要求的运行时。请先安装 Java {requiredJava}，或在「设置」里指定它的路径。");
+        var clientJar = resolved.ClientJarPath;
 
         Step(2, $"使用 Java {java.Major} · {java.Home}");
 
-        // 版本隔离：整个 .minecraft 等价目录换成 versions/<id>，
-        // 存档 / mods / options.txt 就都跟着这个版本走了，多版本互不干扰。
-        var gameDir = opt.Isolated ? Paths.VersionDir(versionId) : Paths.GameDir;
-        Directory.CreateDirectory(gameDir);
+        var gameDir = RootAccess.Child(target.GameRoot, "");
+        var assetsDir = RootAccess.Child(target.LibraryRoot, "assets");
+        var libraryDir = RootAccess.Child(target.LibraryRoot, "libraries");
+        var nativesDir = RootAccess.Child(target.VersionRoot, "natives");
+        var versionJson = RootAccess.Child(target.VersionRoot, versionId + ".json");
         var assetsIndexName = detail.AssetIndex?.Id ?? detail.Assets ?? "legacy";
-        var nativesDir = Paths.VersionNatives(versionId);
-        Directory.CreateDirectory(nativesDir);
+        if (destination?.Kind == LaunchDestinationKind.World)
+        {
+            var folder = RootAccess.Segment(destination.Value);
+            if (!File.Exists(RootAccess.Child(target.GameRoot, Path.Combine("saves", folder, "level.dat"))))
+                throw new IOException("所选世界已移动或不可用。");
+        }
+        var quickPath = SessionHistory.QuickPath(sessionId);
+        var features = new HashSet<string>(StringComparer.Ordinal) { "has_quick_plays_support" };
+        if (!opt.Fullscreen && opt.WindowWidth > 0 && opt.WindowHeight > 0) features.Add("has_custom_resolution");
+        if (destination != null) features.Add(destination.Kind == LaunchDestinationKind.World
+            ? "is_quick_play_singleplayer" : "is_quick_play_multiplayer");
 
         // ---- classpath ----
         Step(3, "整理依赖库，准备启动进程…");
-        var cp = new List<string>();
-        foreach (var lib in detail.Libraries ?? new List<Library>())
-        {
-            if (!VersionService.IsAllowed(lib.Rules)) continue;
-
-            // 只有「旧式 natives」（version json 里有 natives 映射、要解压到指定目录那种）才跳过；
-            // 1.19+ 的 natives 是普通 jar（名字里带 :natives-windows），LWJGL 需要它们留在 classpath 上
-            // 自己提取 dll —— 跳过就会报 Failed to locate library: lwjgl.dll。
-            if (lib.Natives is { Count: > 0 }) continue;
-
-            var artifact = lib.Downloads?.Artifact;
-            var path = artifact?.Path;
-            if (string.IsNullOrEmpty(path))
-            {
-                // 只有 URL 的库（极少）：按 maven 命名推路径
-                var guessed = GameInstaller.MavenToPath(lib.Name);
-                if (string.IsNullOrEmpty(guessed)) continue;
-                var full = Path.Combine(Paths.LibrariesDir, guessed.Replace('/', Path.DirectorySeparatorChar));
-                if (File.Exists(full)) cp.Add(full);
-                continue;
-            }
-
-            var local = Path.Combine(Paths.LibrariesDir, path.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(local)) cp.Add(local);
-        }
-        cp.Add(clientJar);
-
-        var classpath = string.Join(";", cp);
+        // Resolve explicit module paths before expanding the manifest's classpath placeholder.
+        string classpath = "${classpath}";
 
         // ---- 参数替换表 ----
         var uuid = string.IsNullOrEmpty(opt.Uuid) ? OfflineUuid(opt.PlayerName) : opt.Uuid;
@@ -131,24 +98,29 @@ public sealed class LaunchService
             .Replace("${auth_uuid}", uuid)
             .Replace("${auth_access_token}", opt.AccessToken)
             .Replace("${auth_session}", opt.AccessToken)
-            .Replace("${clientid}", "linx")
-            .Replace("${auth_xuid}", "0")
-            .Replace("${user_type}", "legacy")
+            .Replace("${clientid}", opt.ClientId)
+            .Replace("${resolution_width}", opt.WindowWidth.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            .Replace("${resolution_height}", opt.WindowHeight.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            .Replace("${quickPlayPath}", quickPath)
+            .Replace("${quickPlaySingleplayer}", destination?.Value ?? "")
+            .Replace("${quickPlayMultiplayer}", destination?.Value ?? "")
+            .Replace("${auth_xuid}", opt.Xuid)
+            .Replace("${user_type}", opt.UserType)
             .Replace("${user_properties}", "{}")
             .Replace("${version_name}", versionId)
             .Replace("${version_type}", string.IsNullOrEmpty(detail.Type) ? "release" : detail.Type)
             .Replace("${game_directory}", gameDir)
-            .Replace("${game_assets}", Paths.AssetsVirtual)
-            .Replace("${assets_root}", Paths.AssetsDir)
+            .Replace("${game_assets}", Path.Combine(assetsDir, "virtual"))
+            .Replace("${assets_root}", assetsDir)
             .Replace("${assets_index_name}", assetsIndexName)
             .Replace("${natives_directory}", nativesDir)
             .Replace("${launcher_name}", "XMLLauncher")
             .Replace("${launcher_version}", RemoteService.DisplayVersion)
             .Replace("${classpath}", classpath)
             .Replace("${classpath_separator}", ";")
-            .Replace("${library_directory}", Paths.LibrariesDir)
+            .Replace("${library_directory}", libraryDir)
             .Replace("${primary_jar}", clientJar)
-            .Replace("${version_json}", Paths.VersionJson(versionId));
+            .Replace("${version_json}", versionJson);
 
         // ---- JVM 参数 ----
         var jvm = new List<string>();
@@ -162,22 +134,17 @@ public sealed class LaunchService
         jvm.Add("-XX:G1NewSizePercent=20");
         jvm.Add("-XX:G1MaxNewSizePercent=40");
 
-        if (detail.Arguments?.Jvm is { Count: > 0 })
+        IEnumerable<string> ManifestArgs(List<JsonElement>? elements)
         {
-            foreach (var el in detail.Arguments.Jvm)
+            foreach (var el in elements ?? [])
             {
-                if (el.ValueKind == JsonValueKind.String)
-                {
-                    var s = el.GetString();
-                    if (!string.IsNullOrEmpty(s)) jvm.Add(Subst(s));
-                }
-                else if (el.ValueKind == JsonValueKind.Object && RulesPass(el))
-                {
-                    if (el.TryGetProperty("value", out var v))
-                        foreach (var one in ReadStringOrArray(v)) jvm.Add(Subst(one));
-                }
+                if (el.ValueKind == JsonValueKind.String && el.GetString() is { Length: > 0 } value) yield return value;
+                else if (el.ValueKind == JsonValueKind.Object && RulesPass(el, features, java.Arch) && el.TryGetProperty("value", out var values))
+                    foreach (var item in ReadStringOrArray(values)) yield return item;
             }
         }
+        if (detail.Arguments?.Jvm is { Count: > 0 } manifestJvm)
+            jvm.AddRange(ManifestArgs(manifestJvm).Select(Subst));
         else
         {
             jvm.Add($"-Djava.library.path={nativesDir}");
@@ -187,102 +154,122 @@ public sealed class LaunchService
             jvm.Add(classpath);
         }
 
-        if (!string.IsNullOrWhiteSpace(opt.ExtraJvmArgs))
-            jvm.AddRange(SplitArgs(opt.ExtraJvmArgs!));
+        var extraJvm = string.IsNullOrWhiteSpace(opt.ExtraJvmArgs) ? [] : SplitArgs(opt.ExtraJvmArgs);
+        var dependencies = new LaunchDependencies(target, resolved, java, features, [.. jvm, .. extraJvm]);
+        classpath = string.Join(";", dependencies.Classpath.Append(clientJar));
+        for (int i = 0; i < jvm.Count; i++) jvm[i] = jvm[i].Replace("${classpath}", classpath);
+        dependencies.IncludeJvmPaths(jvm);
+        jvm.AddRange(extraJvm);
+        if (!jvm.Any(a => a.StartsWith("-Djava.library.path=", StringComparison.Ordinal))) jvm.Add($"-Djava.library.path={nativesDir}");
+
+        // The player's JVM options may supply their own classpath. Make the bridge available on the effective one.
+        string bridge = Path.Combine(AppContext.BaseDirectory, "Assets", "Launch");
+        int classpathFlag = jvm.FindLastIndex(arg => arg is "-cp" or "-classpath" or "--class-path" || arg.StartsWith("--class-path=", StringComparison.Ordinal));
+        if (classpathFlag < 0) jvm.AddRange(["-cp", bridge + ";" + classpath]);
+        else if (jvm[classpathFlag].StartsWith("--class-path=", StringComparison.Ordinal))
+            jvm[classpathFlag] = "--class-path=" + bridge + ";" + jvm[classpathFlag]["--class-path=".Length..];
+        else if (classpathFlag + 1 < jvm.Count) jvm[classpathFlag + 1] = bridge + ";" + jvm[classpathFlag + 1];
+        else throw new IOException("JVM 参数缺少类路径值。");
 
         // ---- 游戏参数 ----
-        var game = new List<string>();
-        if (detail.Arguments?.Game is { Count: > 0 })
-        {
-            foreach (var el in detail.Arguments.Game)
-            {
-                if (el.ValueKind == JsonValueKind.String)
-                {
-                    var s = el.GetString();
-                    if (!string.IsNullOrEmpty(s)) game.Add(Subst(s));
-                }
-                else if (el.ValueKind == JsonValueKind.Object && RulesPass(el))
-                {
-                    if (el.TryGetProperty("value", out var v))
-                        foreach (var one in ReadStringOrArray(v)) game.Add(Subst(one));
-                }
-            }
-        }
-        else if (!string.IsNullOrWhiteSpace(detail.MinecraftArguments))
-        {
-            foreach (var a in SplitArgs(detail.MinecraftArguments!))
-                game.Add(Subst(a));
-        }
-        else
+        // Identify the publisher build from manifest literals before substituting account or session values.
+        var declaredGame = string.IsNullOrWhiteSpace(detail.MinecraftArguments) ? new List<string>() : SplitArgs(detail.MinecraftArguments);
+        declaredGame.AddRange(ManifestArgs(detail.Arguments?.Game));
+        var loader = ForgeRuntime.Identify(detail, declaredGame);
+        var game = declaredGame.Select(Subst).ToList();
+        if (game.Count == 0 && detail.Arguments?.Game is not { Count: > 0 })
         {
             game.AddRange(new[] { "--username", opt.PlayerName, "--version", versionId, "--gameDir", gameDir,
-                "--assetsDir", Paths.AssetsDir, "--assetIndex", assetsIndexName, "--uuid", uuid,
-                "--accessToken", opt.AccessToken, "--userType", "legacy", "--versionType", "release" });
+                "--assetsDir", assetsDir, "--assetIndex", assetsIndexName, "--uuid", uuid,
+                "--accessToken", opt.AccessToken, "--userType", opt.UserType, "--versionType", "release" });
         }
 
-        if (opt.Fullscreen) game.Add("--fullscreen");
 
-        // --quickPlayMultiplayer 是 1.20 才有的。低版本传了会直接被忽略，
-        // 用户以为「点了就自动进服」，结果停在主菜单，所以这里先判断版本。
-        if (!string.IsNullOrWhiteSpace(opt.QuickJoinAddress) && SupportsQuickPlay(versionId))
+        string[] managed = ["--quickPlayPath", "--quickPlaySingleplayer", "--quickPlayMultiplayer", "--gameDir",
+            "--width", "--height", "--accessToken", "--username", "--uuid", "--userType", "--clientId", "--xuid"];
+        for (int i = 0; i < game.Count; i++)
         {
-            game.Add("--quickPlayMultiplayer");
-            game.Add(opt.QuickJoinAddress!);
+            int separator = game[i].IndexOf('=');
+            if (separator <= 0 || !managed.Contains(game[i][..separator])) continue;
+            var value = game[i][(separator + 1)..];
+            game[i] = game[i][..separator];
+            game.Insert(++i, value);
+        }
+        foreach (var key in managed)
+        {
+            int first = game.IndexOf(key);
+            if (first < 0) continue;
+            if (first + 1 >= game.Count) throw new IOException($"版本参数 {key} 缺少值。");
+            int duplicate;
+            while ((duplicate = game.IndexOf(key, first + 2)) >= 0)
+            {
+                if (duplicate + 1 >= game.Count || game[duplicate + 1] != game[first + 1]) throw new IOException($"版本继承中有冲突的 {key} 参数。");
+                game.RemoveRange(duplicate, 2);
+            }
+            var value = game[first + 1];
+            if (key == "--gameDir" && !InstanceCatalog.SamePath(value, gameDir) ||
+                key == "--quickPlayPath" && value != quickPath ||
+                key == "--quickPlaySingleplayer" && (destination?.Kind != LaunchDestinationKind.World || value != destination.Value) ||
+                key == "--quickPlayMultiplayer" && (destination is not { Kind: LaunchDestinationKind.Server or LaunchDestinationKind.Room } || value != destination.Value) ||
+                key == "--username" && value != opt.PlayerName || key == "--uuid" && value != uuid ||
+                key == "--accessToken" && value != opt.AccessToken || key == "--userType" && value != opt.UserType)
+                throw new IOException($"版本参数 {key} 与本次目标不一致。");
+        }
+        if (opt.Fullscreen && !game.Contains("--fullscreen")) game.Add("--fullscreen");
+        if (features.Contains("has_custom_resolution") && (!string.IsNullOrWhiteSpace(detail.MinecraftArguments) || detail.Arguments?.Game is not { Count: > 0 }))
+        {
+            if (!game.Contains("--width")) game.AddRange(["--width", Subst("${resolution_width}")]);
+            if (!game.Contains("--height")) game.AddRange(["--height", Subst("${resolution_height}")]);
         }
         if (!string.IsNullOrWhiteSpace(opt.ExtraGameArgs))
-            game.AddRange(SplitArgs(opt.ExtraGameArgs!));
-
-        // ---- 组装 ----
-        var mainClass = detail.MainClass ?? "net.minecraft.client.main.Main";
-        var allArgs = new List<string>(jvm) { mainClass };
-        allArgs.AddRange(game);
-
-        // ---- 启动 ----
-        Step(3, "正在启动 java 进程…");
-        var consoleJava = Path.Combine(java.Home, "bin", "java.exe");
-        var exe = File.Exists(consoleJava) ? consoleJava : java.Exe;
-
-        var psi = new ProcessStartInfo(exe)
         {
-            UseShellExecute = false,
-            WorkingDirectory = gameDir,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8
-        };
-        foreach (var a in allArgs) psi.ArgumentList.Add(a);
-
-        var logDir = Path.Combine(Paths.AppData, "logs");
-        Directory.CreateDirectory(logDir);
-        var logFile = Path.Combine(logDir, $"game-{DateTime.Now:yyyyMMdd-HHmmss}.log");
-
-        var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        var logWriter = new StreamWriter(logFile, false, Encoding.UTF8) { AutoFlush = true };
-
-        proc.OutputDataReceived += (_, e) => { if (e.Data is not null) { try { logWriter.WriteLine(e.Data); } catch { } } };
-        proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) { try { logWriter.WriteLine(e.Data); } catch { } } };
-        proc.Exited += (_, _) => { try { logWriter.Dispose(); } catch { } };
-
-        if (!proc.Start())
-            throw new IOException("游戏进程启动失败");
-
-        proc.BeginOutputReadLine();
-        proc.BeginErrorReadLine();
-
-        Step(4, "游戏进程已运行，等待主窗口出现…");
-
-        Log.Info($"启动 {versionId} · Java {java.Major} · 内存 {mem}M");
-
-        return new LaunchResult
+            var extra = SplitArgs(opt.ExtraGameArgs);
+            foreach (var argument in extra)
+            {
+                string key = argument.Split('=', 2)[0];
+                if (key.StartsWith("--quickPlay", StringComparison.OrdinalIgnoreCase) ||
+                    managed.Contains(key) || key is "--fullscreen" or "--server" or "--port")
+                    throw new IOException($"额外游戏参数 {key} 与本次启动配置冲突。");
+            }
+            game.AddRange(extra);
+        }
+        if (opt.AccessToken.Length > 1 && jvm.Any(a => a.Contains(opt.AccessToken, StringComparison.Ordinal)))
+            throw new IOException("版本配置在 JVM 参数中引用了游戏凭据。");
+        dependencies.EnsureAsync(loader, text => Step(3, text), ct).GetAwaiter().GetResult();
+        if (java.Major >= 17 && LaunchDependencies.UsesEarlyDisplay(jvm, libraryDir))
+            AddEarlyPresent(jvm, bridge);
+        return new JavaLaunchPlan
         {
-            Process = proc,
-            CommandLine = BuildCommandPreview(exe, allArgs),
-            LogFile = logFile,
-            GameDir = gameDir
+            SessionId = sessionId, BaseVersionId = resolved.BaseId, Requirement = requirement, JavaHome = java.Home,
+            MainClass = detail.MainClass ?? "net.minecraft.client.main.Main", JvmArguments = jvm,
+            GameArguments = game, Secret = opt.AccessToken,
+            QuickTargetSupported = destination != null && HasPair(game,
+                destination.Kind == LaunchDestinationKind.World ? "--quickPlaySingleplayer" : "--quickPlayMultiplayer", destination.Value),
+            EntryLogSupported = HasPair(game, "--quickPlayPath", quickPath)
         };
     }
+
+    private static void AddEarlyPresent(List<string> jvm, string bridge)
+    {
+        string agent = Path.Combine(bridge, "early-present.jar");
+        string argument = "-javaagent:" + agent;
+        if (agent.Contains('=') || jvm.Contains(argument, StringComparer.OrdinalIgnoreCase)) return;
+        try
+        {
+            using var stream = File.OpenRead(agent);
+            if (Convert.ToHexString(SHA256.HashData(stream)) == "6BD5AB38153EF0FD4B024A72F8902E279E21732C062EA9521CCBB38ACCD1B57D")
+                jvm.Add(argument);
+            else
+                Log.Warn("早期加载画面适配器校验失败，继续使用加载器自带的呈现方式。");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"早期加载画面适配器不可用，继续使用加载器自带的呈现方式。{ex.Message}");
+        }
+    }
+
+    private static bool HasPair(List<string> args, string key, string value) =>
+        args.Zip(args.Skip(1)).Any(pair => pair.First == key && pair.Second == value);
 
     public static string OfflineUuid(string name)
     {
@@ -291,10 +278,10 @@ public sealed class LaunchService
         var hash = md5.ComputeHash(Encoding.UTF8.GetBytes("OfflinePlayer:" + name));
         hash[6] = (byte)((hash[6] & 0x0f) | 0x30);
         hash[8] = (byte)((hash[8] & 0x3f) | 0x80);
-        return new Guid(hash).ToString("N");
+        return new Guid(hash, bigEndian: true).ToString("N");
     }
 
-    private static bool RulesPass(JsonElement obj)
+    private static bool RulesPass(JsonElement obj, HashSet<string> features, string arch)
     {
         if (!obj.TryGetProperty("rules", out var rules) || rules.ValueKind != JsonValueKind.Array)
             return true;
@@ -304,18 +291,30 @@ public sealed class LaunchService
         {
             if (r.TryGetProperty("os", out var os) && os.ValueKind == JsonValueKind.Object)
             {
-                if (os.TryGetProperty("name", out var n) && n.GetString() is { } osName &&
-                    !osName.Equals("windows", StringComparison.OrdinalIgnoreCase))
-                    continue;
+                if (!PlatformMatches(os.TryGetProperty("name", out var name) ? name.GetString() : null,
+                    os.TryGetProperty("arch", out var architecture) ? architecture.GetString() : null,
+                    os.TryGetProperty("version", out var version) ? version.GetString() : null, arch)) continue;
             }
 
-            if (r.TryGetProperty("features", out _)) continue;
+            if (r.TryGetProperty("features", out var requested) && requested.EnumerateObject().Any(
+                f => f.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || features.Contains(f.Name) != f.Value.GetBoolean())) continue;
 
             var action = r.TryGetProperty("action", out var a) ? a.GetString() : "allow";
             allowed = string.Equals(action, "allow", StringComparison.OrdinalIgnoreCase);
         }
         return allowed;
     }
+
+    internal static bool PlatformMatches(string? name, string? arch, string? version, string runtimeArch) =>
+        (string.IsNullOrEmpty(name) || name.Equals("windows", StringComparison.OrdinalIgnoreCase)) &&
+        (string.IsNullOrEmpty(arch) || NormalizeArch(arch) == NormalizeArch(runtimeArch)) &&
+        (string.IsNullOrEmpty(version) || Regex.IsMatch(Environment.OSVersion.Version.ToString(), version,
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)));
+
+    private static string NormalizeArch(string value) => value.ToLowerInvariant() switch
+    {
+        "amd64" or "x86_64" => "x64", "i386" or "i686" => "x86", "aarch64" => "arm64", _ => value.ToLowerInvariant()
+    };
 
     private static IEnumerable<string> ReadStringOrArray(JsonElement v)
     {
@@ -334,48 +333,20 @@ public sealed class LaunchService
         }
     }
 
-    /// <summary>按空格切分参数，支持双引号包裹</summary>
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+    [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr memory);
+
     public static List<string> SplitArgs(string line)
     {
-        var result = new List<string>();
-        var sb = new StringBuilder();
-        bool quoted = false;
-        foreach (var c in line)
+        var argv = CommandLineToArgvW("java " + line, out int count);
+        if (argv == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        try
         {
-            if (c == '"') { quoted = !quoted; continue; }
-            if (char.IsWhiteSpace(c) && !quoted)
-            {
-                if (sb.Length > 0) { result.Add(sb.ToString()); sb.Clear(); }
-                continue;
-            }
-            sb.Append(c);
+            var args = new List<string>(count - 1);
+            for (int i = 1; i < count; i++) args.Add(Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size))!);
+            return args;
         }
-        if (sb.Length > 0) result.Add(sb.ToString());
-        return result;
-    }
-
-    private static string BuildCommandPreview(string exe, List<string> args)
-    {
-        var sb = new StringBuilder();
-        sb.Append('"').Append(exe).Append('"');
-        foreach (var a in args)
-        {
-            if (a.Length > 160) { sb.Append(" …"); continue; }
-            sb.Append(' ').Append(a.Contains(' ') ? $"\"{a}\"" : a);
-        }
-        return sb.ToString();
-    }
-
-    /// <summary>1.20 起客户端才认 --quickPlayMultiplayer。</summary>
-    public static bool SupportsQuickPlay(string versionId)
-    {
-        if (string.IsNullOrWhiteSpace(versionId)) return false;
-
-        var m = System.Text.RegularExpressions.Regex.Match(versionId, @"(\d+)\.(\d+)");
-        if (!m.Success) return false;
-
-        var major = int.Parse(m.Groups[1].Value);
-        var minor = int.Parse(m.Groups[2].Value);
-        return major > 1 || (major == 1 && minor >= 20);
+        finally { LocalFree(argv); }
     }
 }
